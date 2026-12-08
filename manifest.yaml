@@ -367,6 +367,13 @@ datasets:
   startup_overview:
     params: [date_start, date_end, use_date_end, cold_threshold_ms]
     sql: |
+      /* SWITCH_A1 startup_overview */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old parameter table (unchanged).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di. DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         Other startup_* datasets are not part of this switch. */
       WITH __src AS (
       SELECT
         v.event_date, v.event_name, v.user_id, v.event_id, v.event_timestamp, v.user_pseudo_id,
@@ -384,6 +391,7 @@ datasets:
       ) k
       WHERE v.event_date >= :date_start AND (:use_date_end = 0 OR v.event_date <= :date_end)
         AND v.event_date >= DATE '2026-11-10'
+        AND v.event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND v.event_name = 'app_launch_cold'
         AND GET_JSON_STRING(v.event_params, CONCAT('$.', k.event_param_key)) IS NOT NULL
       UNION ALL
@@ -396,7 +404,7 @@ datasets:
         AND event_param_key IN ('startup_process_to_create_ms', 'startup_oncreate_cost_ms', 'startup_to_cold_event_ms', 'startup_first_frame_ms')
         AND event_name = 'app_launch_cold'
       ),
-      c AS (
+      c_src AS (
         SELECT event_id,
           MAX(CASE WHEN event_param_key = 'startup_process_to_create_ms' THEN CAST(event_param_value AS DOUBLE) END) AS process_to_create_ms,
           MAX(CASE WHEN event_param_key = 'startup_oncreate_cost_ms' THEN CAST(event_param_value AS DOUBLE) END) AS oncreate_cost_ms,
@@ -407,6 +415,32 @@ datasets:
           AND event_param_key IN ('startup_process_to_create_ms','startup_oncreate_cost_ms','startup_to_cold_event_ms','startup_first_frame_ms')
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
+        GROUP BY event_id
+      ),
+      c AS (
+        SELECT event_id,
+          MAX(process_to_create_ms) AS process_to_create_ms,
+          MAX(oncreate_cost_ms) AS oncreate_cost_ms,
+          MAX(to_cold_event_ms) AS to_cold_event_ms,
+          MAX(first_frame_ms) AS first_frame_ms
+        FROM (
+          SELECT event_id, process_to_create_ms, oncreate_cost_ms, to_cold_event_ms, first_frame_ms
+          FROM c_src
+          UNION ALL
+          SELECT event_id,
+            startup_process_to_create_ms AS process_to_create_ms,
+            startup_oncreate_cost_ms AS oncreate_cost_ms,
+            startup_to_cold_event_ms AS to_cold_event_ms,
+            startup_first_frame_ms AS first_frame_ms
+          FROM dwd.dwd_app_tech_event_di
+          WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+            AND event_date >= DATE '2026-11-10'
+            AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+            AND event_name = 'app_launch_cold'
+            AND platform = 'Android'
+            AND (startup_process_to_create_ms IS NOT NULL OR startup_oncreate_cost_ms IS NOT NULL
+                 OR startup_to_cold_event_ms IS NOT NULL OR startup_first_frame_ms IS NOT NULL)
+        ) u
         GROUP BY event_id
       )
       SELECT
@@ -428,6 +462,13 @@ datasets:
   startup_daily:
     params: [date_start, date_end, use_date_end, cold_threshold_ms]
     sql: |
+      /* SWITCH_A_NEXT startup_daily */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         Other datasets are switched separately. */
       WITH __src AS (
       SELECT
         v.event_date, v.event_name, v.user_id, v.event_id, v.event_timestamp, v.user_pseudo_id,
@@ -443,6 +484,7 @@ datasets:
       ) k
       WHERE v.event_date >= :date_start AND (:use_date_end = 0 OR v.event_date <= :date_end)
         AND v.event_date >= DATE '2026-11-10'
+        AND v.event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND v.event_name = 'app_launch_cold'
         AND GET_JSON_STRING(v.event_params, CONCAT('$.', k.event_param_key)) IS NOT NULL
       UNION ALL
@@ -455,7 +497,7 @@ datasets:
         AND event_param_key IN ('startup_process_to_create_ms', 'startup_oncreate_cost_ms', 'startup_to_cold_event_ms')
         AND event_name = 'app_launch_cold'
       ),
-      c AS (
+      c_src AS (
         SELECT event_date, event_id,
           MAX(CASE WHEN event_param_key = 'startup_process_to_create_ms' THEN CAST(event_param_value AS DOUBLE) END) AS process_to_create_ms,
           MAX(CASE WHEN event_param_key = 'startup_oncreate_cost_ms' THEN CAST(event_param_value AS DOUBLE) END) AS oncreate_cost_ms,
@@ -465,6 +507,30 @@ datasets:
           AND event_param_key IN ('startup_process_to_create_ms','startup_oncreate_cost_ms','startup_to_cold_event_ms')
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
+        GROUP BY event_date, event_id
+      ),
+      c AS (
+        SELECT event_date, event_id,
+          MAX(process_to_create_ms) AS process_to_create_ms,
+          MAX(oncreate_cost_ms) AS oncreate_cost_ms,
+          MAX(to_cold_event_ms) AS to_cold_event_ms
+        FROM (
+          SELECT event_date, event_id, process_to_create_ms, oncreate_cost_ms, to_cold_event_ms
+          FROM c_src
+          UNION ALL
+          SELECT event_date, event_id,
+            startup_process_to_create_ms AS process_to_create_ms,
+            startup_oncreate_cost_ms AS oncreate_cost_ms,
+            startup_to_cold_event_ms AS to_cold_event_ms
+          FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND (startup_process_to_create_ms IS NOT NULL OR startup_oncreate_cost_ms IS NOT NULL
+               OR startup_to_cold_event_ms IS NOT NULL)
+        ) u
         GROUP BY event_date, event_id
       )
       SELECT
@@ -482,6 +548,13 @@ datasets:
   startup_by_version:
     params: [date_start, date_end, use_date_end, cold_threshold_ms]
     sql: |
+      /* SWITCH_A_NEXT startup_by_version */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         QUERY SEMANTICS CHANGE (de-duplication): the old SQL read ODS v2_hi without de-duplicating by event_id, so duplicated rows (re-ingested hourly rows, about 0.75% of launch events and about 2% of crash events) were counted more than once. Reading DWD (already one row per event_id per event_date) removes those duplicates, so counts are about 0.7% to 3% lower than before (crash about 2%, launch about 0.75%). This is a metric correction, not a data loss. Distinct-user columns are unaffected. The date range newer than the DWD boundary still reads ods v2_hi without de-duplication, as before. */
       WITH __v2_base AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -489,6 +562,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name = 'app_launch_cold'
       ),
       __param AS (
@@ -532,7 +606,7 @@ datasets:
           AND event_date <= DATE '2026-11-09'
         AND event_name = 'app_launch_cold'
       ),
-      c AS (
+      c_src AS (
         SELECT event_id,
           MAX(CASE WHEN event_param_key = 'startup_process_to_create_ms' THEN CAST(event_param_value AS DOUBLE) END) AS process_to_create_ms,
           MAX(CASE WHEN event_param_key = 'startup_oncreate_cost_ms' THEN CAST(event_param_value AS DOUBLE) END) AS oncreate_cost_ms,
@@ -544,6 +618,34 @@ datasets:
           AND (:use_date_end = 0 OR event_date <= :date_end)
         GROUP BY event_id
       ),
+      __dwd AS (
+        SELECT event_id, app_version, startup_process_to_create_ms, startup_oncreate_cost_ms, startup_to_cold_event_ms
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
+      ),
+      c AS (
+        SELECT event_id,
+          MAX(process_to_create_ms) AS process_to_create_ms,
+          MAX(oncreate_cost_ms) AS oncreate_cost_ms,
+          MAX(to_cold_event_ms) AS to_cold_event_ms
+        FROM (
+          SELECT event_id, process_to_create_ms, oncreate_cost_ms, to_cold_event_ms
+          FROM c_src
+          UNION ALL
+          SELECT event_id,
+            startup_process_to_create_ms AS process_to_create_ms,
+            startup_oncreate_cost_ms AS oncreate_cost_ms,
+            startup_to_cold_event_ms AS to_cold_event_ms
+          FROM __dwd
+          WHERE (startup_process_to_create_ms IS NOT NULL OR startup_oncreate_cost_ms IS NOT NULL OR startup_to_cold_event_ms IS NOT NULL)
+        ) u
+        GROUP BY event_id
+      ),
       v AS (
         SELECT event_id, get_json_string(app_info, '$.version') AS app_version
         FROM __evt
@@ -552,6 +654,8 @@ datasets:
           AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
+        UNION ALL
+        SELECT event_id, app_version FROM __dwd
       )
       SELECT
         v.app_version,
@@ -571,6 +675,13 @@ datasets:
   startup_by_model:
     params: [date_start, date_end, use_date_end, cold_threshold_ms]
     sql: |
+      /* SWITCH_A_NEXT startup_by_model */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         QUERY SEMANTICS CHANGE (de-duplication): the old SQL read ODS v2_hi without de-duplicating by event_id, so duplicated rows (re-ingested hourly rows, about 0.75% of launch events and about 2% of crash events) were counted more than once. Reading DWD (already one row per event_id per event_date) removes those duplicates, so counts are about 0.7% to 3% lower than before (crash about 2%, launch about 0.75%). This is a metric correction, not a data loss. Distinct-user columns are unaffected. The date range newer than the DWD boundary still reads ods v2_hi without de-duplication, as before. */
       WITH __v2_base AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -578,6 +689,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name = 'app_launch_cold'
       ),
       __param AS (
@@ -617,7 +729,7 @@ datasets:
           AND event_date <= DATE '2026-11-09'
         AND event_name = 'app_launch_cold'
       ),
-      c AS (
+      c_src AS (
         SELECT event_id,
           MAX(CASE WHEN event_param_key = 'startup_to_cold_event_ms' THEN CAST(event_param_value AS DOUBLE) END) AS to_cold_event_ms
         FROM __param
@@ -625,6 +737,30 @@ datasets:
           AND event_param_key = 'startup_to_cold_event_ms'
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
+        GROUP BY event_id
+      ),
+      __dwd AS (
+        SELECT event_id, brand, model, os_version, startup_to_cold_event_ms
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
+      ),
+      c AS (
+        SELECT event_id,
+          MAX(to_cold_event_ms) AS to_cold_event_ms
+        FROM (
+          SELECT event_id, to_cold_event_ms
+          FROM c_src
+          UNION ALL
+          SELECT event_id,
+            startup_to_cold_event_ms AS to_cold_event_ms
+          FROM __dwd
+          WHERE startup_to_cold_event_ms IS NOT NULL
+        ) u
         GROUP BY event_id
       ),
       d AS (
@@ -638,6 +774,8 @@ datasets:
           AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
+        UNION ALL
+        SELECT event_id, brand, model, os_version FROM __dwd
       )
       SELECT
         d.brand,
@@ -655,6 +793,13 @@ datasets:
   startup_by_os:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT startup_by_os */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         QUERY SEMANTICS CHANGE (de-duplication): the old SQL read ODS v2_hi without de-duplicating by event_id, so duplicated rows (re-ingested hourly rows, about 0.75% of launch events and about 2% of crash events) were counted more than once. Reading DWD (already one row per event_id per event_date) removes those duplicates, so counts are about 0.7% to 3% lower than before (crash about 2%, launch about 0.75%). This is a metric correction, not a data loss. Distinct-user columns are unaffected. The date range newer than the DWD boundary still reads ods v2_hi without de-duplication, as before. */
       WITH __v2_base AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -662,6 +807,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name = 'app_launch_cold'
       ),
       __param AS (
@@ -701,7 +847,7 @@ datasets:
           AND event_date <= DATE '2026-11-09'
         AND event_name = 'app_launch_cold'
       ),
-      c AS (
+      c_src AS (
         SELECT event_id,
           MAX(CASE WHEN event_param_key = 'startup_to_cold_event_ms' THEN CAST(event_param_value AS DOUBLE) END) AS to_cold_event_ms
         FROM __param
@@ -709,6 +855,30 @@ datasets:
           AND event_param_key = 'startup_to_cold_event_ms'
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
+        GROUP BY event_id
+      ),
+      __dwd AS (
+        SELECT event_id, os_version, startup_to_cold_event_ms
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
+      ),
+      c AS (
+        SELECT event_id,
+          MAX(to_cold_event_ms) AS to_cold_event_ms
+        FROM (
+          SELECT event_id, to_cold_event_ms
+          FROM c_src
+          UNION ALL
+          SELECT event_id,
+            startup_to_cold_event_ms AS to_cold_event_ms
+          FROM __dwd
+          WHERE startup_to_cold_event_ms IS NOT NULL
+        ) u
         GROUP BY event_id
       ),
       d AS (
@@ -719,6 +889,8 @@ datasets:
           AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
+        UNION ALL
+        SELECT event_id, os_version FROM __dwd
       )
       SELECT
         d.os_version,
@@ -736,6 +908,14 @@ datasets:
   crash_overview:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT crash_overview */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         Dimensions (platform / app id / version / brand / model / os) are normalised in __evt2 for all three ranges.
+         QUERY SEMANTICS CHANGE (de-duplication): the old SQL read ODS v2_hi without de-duplicating by event_id, so duplicated rows (re-ingested hourly rows, about 0.75% of launch events and about 2% of crash events) were counted more than once. Reading DWD (already one row per event_id per event_date) removes those duplicates, so counts are about 0.7% to 3% lower than before (crash about 2%, launch about 0.75%). This is a metric correction, not a data loss. Distinct-user columns are unaffected. The date range newer than the DWD boundary still reads ods v2_hi without de-duplication, as before. */
       WITH __v2_base AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -743,6 +923,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name IN ('app_crash', 'app_launch_cold')
       ),
       __param AS (
@@ -784,7 +965,7 @@ datasets:
           AND event_date <= DATE '2026-11-09'
         AND event_name IN ('app_crash', 'app_launch_cold')
       ),
-      meta AS (
+      meta_src AS (
         SELECT event_id,
           MAX(CASE WHEN event_param_key = 'exit_reason' THEN event_param_value END) AS exit_reason,
           MAX(CASE WHEN event_param_key = 'process_importance' THEN event_param_value END) AS process_importance
@@ -795,17 +976,52 @@ datasets:
           AND (:use_date_end = 0 OR event_date <= :date_end)
         GROUP BY event_id
       ),
+      __dwd AS (
+        SELECT event_date, event_id, event_name, user_pseudo_id, app_version, brand, model, os_version, exit_reason, process_importance
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name IN ('app_crash', 'app_launch_cold')
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
+      ),
+      meta AS (
+        SELECT event_id,
+          MAX(exit_reason) AS exit_reason,
+          MAX(process_importance) AS process_importance
+        FROM (
+          SELECT event_id, exit_reason, process_importance
+          FROM meta_src
+          UNION ALL
+          SELECT event_id, exit_reason, CAST(process_importance AS VARCHAR) AS process_importance
+          FROM __dwd
+          WHERE event_name = 'app_crash' AND (exit_reason IS NOT NULL OR process_importance IS NOT NULL)
+        ) u
+        GROUP BY event_id
+      ),
+      __evt2 AS (
+        SELECT event_id, event_date, event_name, user_pseudo_id,
+          get_json_string(app_info, '$.version') AS app_version,
+          get_json_string(device, '$.mobile_brand_name') AS brand,
+          get_json_string(device, '$.mobile_model_name') AS model,
+          get_json_string(device, '$.operating_system_version') AS os_version
+        FROM __evt
+        WHERE platform = 'Android'
+          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
+        UNION ALL
+        SELECT event_id, event_date, event_name, user_pseudo_id, app_version, brand, model, os_version
+        FROM __dwd
+      ),
       base AS (
         SELECT e.event_id, e.user_pseudo_id, m.exit_reason,
           CASE WHEN m.process_importance IS NOT NULL
                     AND REGEXP(m.process_importance, '^[0-9]+$')
                     AND CAST(m.process_importance AS INT) <= 200
                THEN 1 ELSE 0 END AS is_foreground
-        FROM __evt e
+        FROM __evt2 e
         JOIN meta m ON m.event_id = e.event_id
         WHERE e.event_name = 'app_crash'
-          AND e.platform = 'Android'
-          AND get_json_string(e.app_info, '$.id') = 'com.flow.mobile'
           AND e.event_date >= :date_start
           AND (:use_date_end = 0 OR e.event_date <= :date_end)
       ),
@@ -824,10 +1040,8 @@ datasets:
       ),
       launches AS (
         SELECT COUNT(*) AS launches, COUNT(DISTINCT user_pseudo_id) AS launch_users
-        FROM __evt
+        FROM __evt2
         WHERE event_name = 'app_launch_cold'
-          AND platform = 'Android'
-          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
       )
@@ -844,6 +1058,14 @@ datasets:
   crash_daily:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT crash_daily */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         Dimensions (platform / app id / version / brand / model / os) are normalised in __evt2 for all three ranges.
+         QUERY SEMANTICS CHANGE (de-duplication): the old SQL read ODS v2_hi without de-duplicating by event_id, so duplicated rows (re-ingested hourly rows, about 0.75% of launch events and about 2% of crash events) were counted more than once. Reading DWD (already one row per event_id per event_date) removes those duplicates, so counts are about 0.7% to 3% lower than before (crash about 2%, launch about 0.75%). This is a metric correction, not a data loss. Distinct-user columns are unaffected. The date range newer than the DWD boundary still reads ods v2_hi without de-duplication, as before. */
       WITH __v2_base AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -851,6 +1073,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name IN ('app_crash', 'app_launch_cold')
       ),
       __param AS (
@@ -892,7 +1115,7 @@ datasets:
           AND event_date <= DATE '2026-11-09'
         AND event_name IN ('app_crash', 'app_launch_cold')
       ),
-      meta AS (
+      meta_src AS (
         SELECT event_id,
           MAX(CASE WHEN event_param_key = 'exit_reason' THEN event_param_value END) AS exit_reason,
           MAX(CASE WHEN event_param_key = 'process_importance' THEN event_param_value END) AS process_importance
@@ -903,17 +1126,52 @@ datasets:
           AND (:use_date_end = 0 OR event_date <= :date_end)
         GROUP BY event_id
       ),
+      __dwd AS (
+        SELECT event_date, event_id, event_name, user_pseudo_id, app_version, brand, model, os_version, exit_reason, process_importance
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name IN ('app_crash', 'app_launch_cold')
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
+      ),
+      meta AS (
+        SELECT event_id,
+          MAX(exit_reason) AS exit_reason,
+          MAX(process_importance) AS process_importance
+        FROM (
+          SELECT event_id, exit_reason, process_importance
+          FROM meta_src
+          UNION ALL
+          SELECT event_id, exit_reason, CAST(process_importance AS VARCHAR) AS process_importance
+          FROM __dwd
+          WHERE event_name = 'app_crash' AND (exit_reason IS NOT NULL OR process_importance IS NOT NULL)
+        ) u
+        GROUP BY event_id
+      ),
+      __evt2 AS (
+        SELECT event_id, event_date, event_name, user_pseudo_id,
+          get_json_string(app_info, '$.version') AS app_version,
+          get_json_string(device, '$.mobile_brand_name') AS brand,
+          get_json_string(device, '$.mobile_model_name') AS model,
+          get_json_string(device, '$.operating_system_version') AS os_version
+        FROM __evt
+        WHERE platform = 'Android'
+          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
+        UNION ALL
+        SELECT event_id, event_date, event_name, user_pseudo_id, app_version, brand, model, os_version
+        FROM __dwd
+      ),
       crashes AS (
         SELECT e.event_date,
           SUM(CASE WHEN m.exit_reason IN ('jvm', 'native') AND CAST(m.process_importance AS INT) <= 200 THEN 1 ELSE 0 END) AS fg_crash_count,
           COUNT(DISTINCT CASE WHEN m.exit_reason IN ('jvm', 'native') AND CAST(m.process_importance AS INT) <= 200 THEN e.user_pseudo_id END) AS fg_crash_users,
           SUM(CASE WHEN m.exit_reason = 'anr' AND CAST(m.process_importance AS INT) <= 200 THEN 1 ELSE 0 END) AS fg_anr_count,
           COUNT(DISTINCT CASE WHEN m.exit_reason = 'anr' AND CAST(m.process_importance AS INT) <= 200 THEN e.user_pseudo_id END) AS fg_anr_users
-        FROM __evt e
+        FROM __evt2 e
         JOIN meta m ON m.event_id = e.event_id
         WHERE e.event_name = 'app_crash'
-          AND e.platform = 'Android'
-          AND get_json_string(e.app_info, '$.id') = 'com.flow.mobile'
           AND REGEXP(m.process_importance, '^[0-9]+$')
           AND e.event_date >= :date_start
           AND (:use_date_end = 0 OR e.event_date <= :date_end)
@@ -921,10 +1179,8 @@ datasets:
       ),
       launches AS (
         SELECT event_date, COUNT(*) AS launches, COUNT(DISTINCT user_pseudo_id) AS launch_users
-        FROM __evt
+        FROM __evt2
         WHERE event_name = 'app_launch_cold'
-          AND platform = 'Android'
-          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
         GROUP BY event_date
@@ -943,6 +1199,13 @@ datasets:
   crash_breakdown:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT crash_breakdown */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         Same as the old SQL, no app id filter on crashes. */
       WITH __src AS (
       SELECT
         v.event_date, v.event_name, v.user_id, v.event_id, v.event_timestamp, v.user_pseudo_id,
@@ -958,6 +1221,7 @@ datasets:
       ) k
       WHERE v.event_date >= :date_start AND (:use_date_end = 0 OR v.event_date <= :date_end)
         AND v.event_date >= DATE '2026-11-10'
+        AND v.event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND v.event_name = 'app_crash'
         AND GET_JSON_STRING(v.event_params, CONCAT('$.', k.event_param_key)) IS NOT NULL
       UNION ALL
@@ -970,7 +1234,7 @@ datasets:
         AND event_param_key IN ('exit_reason', 'detection_source', 'process_importance')
         AND event_name = 'app_crash'
       ),
-      c AS (
+      c_src AS (
         SELECT event_id,
           MAX(CASE WHEN event_param_key = 'exit_reason' THEN event_param_value END) AS exit_reason,
           MAX(CASE WHEN event_param_key = 'detection_source' THEN event_param_value END) AS detection_source,
@@ -980,6 +1244,26 @@ datasets:
           AND event_param_key IN ('exit_reason', 'detection_source', 'process_importance')
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
+        GROUP BY event_id
+      ),
+      c AS (
+        SELECT event_id,
+          MAX(exit_reason) AS exit_reason,
+          MAX(detection_source) AS detection_source,
+          MAX(process_importance) AS process_importance
+        FROM (
+          SELECT event_id, exit_reason, detection_source, process_importance
+          FROM c_src
+          UNION ALL
+          SELECT event_id, exit_reason, detection_source, CAST(process_importance AS VARCHAR) AS process_importance
+          FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name = 'app_crash'
+          AND platform = 'Android'
+          AND (exit_reason IS NOT NULL OR detection_source IS NOT NULL OR process_importance IS NOT NULL)
+        ) u
         GROUP BY event_id
       )
       SELECT
@@ -1003,6 +1287,14 @@ datasets:
   crash_by_version:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT crash_by_version */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         Dimensions (platform / app id / version / brand / model / os) are normalised in __evt2 for all three ranges.
+         QUERY SEMANTICS CHANGE (de-duplication): the old SQL read ODS v2_hi without de-duplicating by event_id, so duplicated rows (re-ingested hourly rows, about 0.75% of launch events and about 2% of crash events) were counted more than once. Reading DWD (already one row per event_id per event_date) removes those duplicates, so counts are about 0.7% to 3% lower than before (crash about 2%, launch about 0.75%). This is a metric correction, not a data loss. Distinct-user columns are unaffected. The date range newer than the DWD boundary still reads ods v2_hi without de-duplication, as before. */
       WITH __v2_base AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -1010,6 +1302,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name IN ('app_crash', 'app_launch_cold')
       ),
       __param AS (
@@ -1051,7 +1344,7 @@ datasets:
           AND event_date <= DATE '2026-11-09'
         AND event_name IN ('app_crash', 'app_launch_cold')
       ),
-      meta AS (
+      meta_src AS (
         SELECT event_id,
           MAX(CASE WHEN event_param_key = 'exit_reason' THEN event_param_value END) AS exit_reason,
           MAX(CASE WHEN event_param_key = 'process_importance' THEN event_param_value END) AS process_importance
@@ -1062,29 +1355,62 @@ datasets:
           AND (:use_date_end = 0 OR event_date <= :date_end)
         GROUP BY event_id
       ),
+      __dwd AS (
+        SELECT event_date, event_id, event_name, user_pseudo_id, app_version, brand, model, os_version, exit_reason, process_importance
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name IN ('app_crash', 'app_launch_cold')
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
+      ),
+      meta AS (
+        SELECT event_id,
+          MAX(exit_reason) AS exit_reason,
+          MAX(process_importance) AS process_importance
+        FROM (
+          SELECT event_id, exit_reason, process_importance
+          FROM meta_src
+          UNION ALL
+          SELECT event_id, exit_reason, CAST(process_importance AS VARCHAR) AS process_importance
+          FROM __dwd
+          WHERE event_name = 'app_crash' AND (exit_reason IS NOT NULL OR process_importance IS NOT NULL)
+        ) u
+        GROUP BY event_id
+      ),
+      __evt2 AS (
+        SELECT event_id, event_date, event_name, user_pseudo_id,
+          get_json_string(app_info, '$.version') AS app_version,
+          get_json_string(device, '$.mobile_brand_name') AS brand,
+          get_json_string(device, '$.mobile_model_name') AS model,
+          get_json_string(device, '$.operating_system_version') AS os_version
+        FROM __evt
+        WHERE platform = 'Android'
+          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
+        UNION ALL
+        SELECT event_id, event_date, event_name, user_pseudo_id, app_version, brand, model, os_version
+        FROM __dwd
+      ),
       crashes AS (
-        SELECT get_json_string(e.app_info, '$.version') AS app_version,
+        SELECT e.app_version AS app_version,
           SUM(CASE WHEN m.exit_reason IN ('jvm', 'native') AND CAST(m.process_importance AS INT) <= 200 THEN 1 ELSE 0 END) AS fg_crash_count,
           COUNT(DISTINCT CASE WHEN m.exit_reason IN ('jvm', 'native') AND CAST(m.process_importance AS INT) <= 200 THEN e.user_pseudo_id END) AS fg_crash_users,
           SUM(CASE WHEN m.exit_reason = 'anr' AND CAST(m.process_importance AS INT) <= 200 THEN 1 ELSE 0 END) AS fg_anr_count,
           COUNT(DISTINCT CASE WHEN m.exit_reason = 'anr' AND CAST(m.process_importance AS INT) <= 200 THEN e.user_pseudo_id END) AS fg_anr_users,
           COUNT(DISTINCT CASE WHEN m.exit_reason = 'anr' THEN e.user_pseudo_id END) AS anr_users
-        FROM __evt e
+        FROM __evt2 e
         JOIN meta m ON m.event_id = e.event_id
         WHERE e.event_name = 'app_crash'
-          AND e.platform = 'Android'
-          AND get_json_string(e.app_info, '$.id') = 'com.flow.mobile'
           AND e.event_date >= :date_start
           AND (:use_date_end = 0 OR e.event_date <= :date_end)
         GROUP BY 1
       ),
       launches AS (
-        SELECT get_json_string(app_info, '$.version') AS app_version,
+        SELECT app_version AS app_version,
           COUNT(*) AS launches, COUNT(DISTINCT user_pseudo_id) AS launch_users
-        FROM __evt
+        FROM __evt2
         WHERE event_name = 'app_launch_cold'
-          AND platform = 'Android'
-          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
         GROUP BY 1
@@ -1106,6 +1432,13 @@ datasets:
   crash_by_model:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT crash_by_model */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning.
+         Dimensions (platform / app id / version / brand / model / os) are normalised in __evt2 for all three ranges. */
       WITH __v2_base AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -1113,6 +1446,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name IN ('app_crash', 'app_launch_cold')
       ),
       __param AS (
@@ -1154,7 +1488,7 @@ datasets:
           AND event_date <= DATE '2026-11-09'
         AND event_name IN ('app_crash', 'app_launch_cold')
       ),
-      meta AS (
+      meta_src AS (
         SELECT event_id,
           MAX(CASE WHEN event_param_key = 'exit_reason' THEN event_param_value END) AS exit_reason,
           MAX(CASE WHEN event_param_key = 'process_importance' THEN event_param_value END) AS process_importance
@@ -1165,18 +1499,53 @@ datasets:
           AND (:use_date_end = 0 OR event_date <= :date_end)
         GROUP BY event_id
       ),
+      __dwd AS (
+        SELECT event_date, event_id, event_name, user_pseudo_id, app_version, brand, model, os_version, exit_reason, process_importance
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name IN ('app_crash', 'app_launch_cold')
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
+      ),
+      meta AS (
+        SELECT event_id,
+          MAX(exit_reason) AS exit_reason,
+          MAX(process_importance) AS process_importance
+        FROM (
+          SELECT event_id, exit_reason, process_importance
+          FROM meta_src
+          UNION ALL
+          SELECT event_id, exit_reason, CAST(process_importance AS VARCHAR) AS process_importance
+          FROM __dwd
+          WHERE event_name = 'app_crash' AND (exit_reason IS NOT NULL OR process_importance IS NOT NULL)
+        ) u
+        GROUP BY event_id
+      ),
+      __evt2 AS (
+        SELECT event_id, event_date, event_name, user_pseudo_id,
+          get_json_string(app_info, '$.version') AS app_version,
+          get_json_string(device, '$.mobile_brand_name') AS brand,
+          get_json_string(device, '$.mobile_model_name') AS model,
+          get_json_string(device, '$.operating_system_version') AS os_version
+        FROM __evt
+        WHERE platform = 'Android'
+          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
+        UNION ALL
+        SELECT event_id, event_date, event_name, user_pseudo_id, app_version, brand, model, os_version
+        FROM __dwd
+      ),
       crashes AS (
         SELECT
-          get_json_string(e.device, '$.mobile_brand_name') AS brand,
-          get_json_string(e.device, '$.mobile_model_name') AS model,
-          get_json_string(e.device, '$.operating_system_version') AS os_version,
+          e.brand AS brand,
+          e.model AS model,
+          e.os_version AS os_version,
           COUNT(DISTINCT CASE WHEN m.exit_reason IN ('jvm', 'native') AND CAST(m.process_importance AS INT) <= 200 THEN e.user_pseudo_id END) AS fg_crash_users,
           COUNT(DISTINCT CASE WHEN m.exit_reason = 'anr' AND CAST(m.process_importance AS INT) <= 200 THEN e.user_pseudo_id END) AS fg_anr_users
-        FROM __evt e
+        FROM __evt2 e
         JOIN meta m ON m.event_id = e.event_id
         WHERE e.event_name = 'app_crash'
-          AND e.platform = 'Android'
-          AND get_json_string(e.app_info, '$.id') = 'com.flow.mobile'
           AND REGEXP(m.process_importance, '^[0-9]+$')
           AND e.event_date >= :date_start
           AND (:use_date_end = 0 OR e.event_date <= :date_end)
@@ -1184,14 +1553,12 @@ datasets:
       ),
       launches AS (
         SELECT
-          get_json_string(device, '$.mobile_brand_name') AS brand,
-          get_json_string(device, '$.mobile_model_name') AS model,
-          get_json_string(device, '$.operating_system_version') AS os_version,
+          brand AS brand,
+          model AS model,
+          os_version AS os_version,
           COUNT(DISTINCT user_pseudo_id) AS launch_users
-        FROM __evt
+        FROM __evt2
         WHERE event_name = 'app_launch_cold'
-          AND platform = 'Android'
-          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
           AND event_date >= :date_start
           AND (:use_date_end = 0 OR event_date <= :date_end)
         GROUP BY 1, 2, 3
@@ -1707,12 +2074,18 @@ datasets:
   device_summary:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT device_summary */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning. */
       SELECT
         COUNT(DISTINCT user_pseudo_id) AS total_users,
-        COUNT(DISTINCT get_json_string(device, '$.mobile_model_name')) AS distinct_models,
-        COUNT(DISTINCT get_json_string(device, '$.mobile_brand_name')) AS distinct_brands
+        COUNT(DISTINCT model) AS distinct_models,
+        COUNT(DISTINCT brand) AS distinct_brands
       FROM (
-        SELECT user_pseudo_id, device, user_id, event_id, event_date, event_name, platform, app_info
+        SELECT user_pseudo_id, get_json_string(device, '$.mobile_model_name') AS model, get_json_string(device, '$.mobile_brand_name') AS brand
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_name = 'app_launch_cold'
         AND platform = 'Android'
@@ -1720,8 +2093,9 @@ datasets:
         AND event_date >= :date_start
         AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         UNION ALL
-        SELECT user_pseudo_id, device, user_id, event_id, event_date, event_name, platform, app_info
+        SELECT user_pseudo_id, get_json_string(device, '$.mobile_model_name') AS model, get_json_string(device, '$.mobile_brand_name') AS brand
         FROM ods_original.ods_clickstream_app_event_di
         WHERE event_name = 'app_launch_cold'
         AND platform = 'Android'
@@ -1729,10 +2103,25 @@ datasets:
         AND event_date >= :date_start
         AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date <= DATE '2026-11-09'
+        UNION ALL
+        SELECT user_pseudo_id, model, brand
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
       ) t
   device_brand_share:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT device_brand_share */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning. */
       WITH __src AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -1740,6 +2129,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name = 'app_launch_cold'
         UNION ALL
         SELECT
@@ -1749,24 +2139,46 @@ datasets:
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date <= DATE '2026-11-09'
         AND event_name = 'app_launch_cold'
+      ),
+      __src2 AS (
+        SELECT user_pseudo_id,
+          get_json_string(device, '$.mobile_brand_name') AS brand,
+          get_json_string(device, '$.mobile_model_name') AS model,
+          get_json_string(device, '$.operating_system_version') AS os_version
+        FROM __src
+        WHERE event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
+          AND event_date >= :date_start
+          AND (:use_date_end = 0 OR event_date <= :date_end)
+        UNION ALL
+        SELECT user_pseudo_id, brand, model, os_version
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
       )
       SELECT
-        get_json_string(device, '$.mobile_brand_name') AS brand,
+        brand,
         COUNT(DISTINCT user_pseudo_id) AS users
-      FROM __src
-      WHERE event_name = 'app_launch_cold'
-        AND platform = 'Android'
-        AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
-        AND event_date >= :date_start
-        AND (:use_date_end = 0 OR event_date <= :date_end)
-        AND get_json_string(device, '$.mobile_brand_name') IS NOT NULL
-        AND get_json_string(device, '$.mobile_brand_name') <> ''
+      FROM __src2
+      WHERE brand IS NOT NULL
+        AND brand <> ''
       GROUP BY brand
       ORDER BY users DESC
       LIMIT 15
   device_model_share:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT device_model_share */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning. */
       WITH __src AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -1774,6 +2186,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name = 'app_launch_cold'
         UNION ALL
         SELECT
@@ -1783,25 +2196,47 @@ datasets:
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date <= DATE '2026-11-09'
         AND event_name = 'app_launch_cold'
+      ),
+      __src2 AS (
+        SELECT user_pseudo_id,
+          get_json_string(device, '$.mobile_brand_name') AS brand,
+          get_json_string(device, '$.mobile_model_name') AS model,
+          get_json_string(device, '$.operating_system_version') AS os_version
+        FROM __src
+        WHERE event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
+          AND event_date >= :date_start
+          AND (:use_date_end = 0 OR event_date <= :date_end)
+        UNION ALL
+        SELECT user_pseudo_id, brand, model, os_version
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
       )
       SELECT
-        get_json_string(device, '$.mobile_brand_name') AS brand,
-        get_json_string(device, '$.mobile_model_name') AS model,
+        brand,
+        model,
         COUNT(DISTINCT user_pseudo_id) AS users
-      FROM __src
-      WHERE event_name = 'app_launch_cold'
-        AND platform = 'Android'
-        AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
-        AND event_date >= :date_start
-        AND (:use_date_end = 0 OR event_date <= :date_end)
-        AND get_json_string(device, '$.mobile_model_name') IS NOT NULL
-        AND get_json_string(device, '$.mobile_model_name') <> ''
+      FROM __src2
+      WHERE model IS NOT NULL
+        AND model <> ''
       GROUP BY brand, model
       ORDER BY users DESC
       LIMIT 30
   device_os_share:
     params: [date_start, date_end, use_date_end]
     sql: |
+      /* SWITCH_A_NEXT device_os_share */
+      /* Hybrid read, three date ranges that never overlap.
+         (1) event_date <= 2026-11-09 reads the old tables (unchanged: ods_clickstream_app_event_di / ods_clickstream_app_event_parameter_hi).
+         (2) 2026-11-10 up to the DWD boundary reads dwd.dwd_app_tech_event_di (platform = 'Android'). DWD is T+1 and lands between 03h10 and 05h05 UTC the next day.
+         (3) Dates newer than the DWD boundary still read ods v2_hi (unchanged) so that yesterday is never empty.
+         DWD boundary = CAST(NOW() - 35 hours AS DATE), same as the startup_overview / T5 hybrid read. Keep this exact form, wrapping it in IF/HOUR defeats partition pruning. */
       WITH __src AS (
         SELECT
           event_id, event_date, event_timestamp, user_id, user_pseudo_id, event_name,
@@ -1809,6 +2244,7 @@ datasets:
         FROM ods_original.ods_clickstream_app_event_v2_hi
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date >= DATE '2026-11-10'
+          AND event_date > CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
         AND event_name = 'app_launch_cold'
         UNION ALL
         SELECT
@@ -1818,18 +2254,34 @@ datasets:
         WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
           AND event_date <= DATE '2026-11-09'
         AND event_name = 'app_launch_cold'
+      ),
+      __src2 AS (
+        SELECT user_pseudo_id,
+          get_json_string(device, '$.mobile_brand_name') AS brand,
+          get_json_string(device, '$.mobile_model_name') AS model,
+          get_json_string(device, '$.operating_system_version') AS os_version
+        FROM __src
+        WHERE event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
+          AND event_date >= :date_start
+          AND (:use_date_end = 0 OR event_date <= :date_end)
+        UNION ALL
+        SELECT user_pseudo_id, brand, model, os_version
+        FROM dwd.dwd_app_tech_event_di
+        WHERE event_date >= :date_start AND (:use_date_end = 0 OR event_date <= :date_end)
+          AND event_date >= DATE '2026-11-10'
+          AND event_date <= CAST(DATE_SUB(NOW(), INTERVAL 35 HOUR) AS DATE)
+          AND event_name = 'app_launch_cold'
+          AND platform = 'Android'
+          AND app_id = 'com.flow.mobile'
       )
       SELECT
-        get_json_string(device, '$.operating_system_version') AS os_version,
+        os_version,
         COUNT(DISTINCT user_pseudo_id) AS users
-      FROM __src
-      WHERE event_name = 'app_launch_cold'
-        AND platform = 'Android'
-        AND get_json_string(app_info, '$.id') = 'com.flow.mobile'
-        AND event_date >= :date_start
-        AND (:use_date_end = 0 OR event_date <= :date_end)
-        AND get_json_string(device, '$.operating_system_version') IS NOT NULL
-        AND get_json_string(device, '$.operating_system_version') <> ''
+      FROM __src2
+      WHERE os_version IS NOT NULL
+        AND os_version <> ''
       GROUP BY os_version
       ORDER BY users DESC
       LIMIT 15
