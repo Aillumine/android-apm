@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 class PrefetchTest(unittest.TestCase):
     def test_inventory_and_parameter_rendering(self):
         datasets = datasets_from_manifest((ROOT / "manifest.yaml").read_text())
-        self.assertEqual(len(datasets), 47)
+        self.assertEqual(len(datasets), 48)
+        self.assertIn("anr_replay", datasets)
         self.assertIn("anr_payload", datasets)
         sql, names = render(datasets["anr_payload"], {
             "date_start": "2026-11-03", "date_end": "2026-11-04",

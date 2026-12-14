@@ -2,6 +2,7 @@ const SLUG = "android-apm";
 
 const SECTION_META = {
   stability: { title: "稳定性", desc: "前台崩溃与 ANR 分离口径、按版本与机型下钻" },
+  replay: { title: "ANR 行为回溯", desc: "聊天页 · 操作轨迹与主线程诊断" },
   anr: { title: "ANR归因", desc: "高 CPU 来源与分类查询" },
   frame: { title: "流畅度", desc: "app_frame_performance 卡顿率分布、最卡页面与版本对比（1% 采样）" },
   startup: { title: "冷启动", desc: "process→onCreate、onCreate 方法体、到上报点的总耗时" },
@@ -1312,6 +1313,27 @@ window.addEventListener("message", event => {
 const LOADERS = {
   stability: loadStability,
   anr: loadAnr,
+  replay: async (isCurrent) => {
+    const root = $("sec-replay");
+    const { date_start, date_end } = dateParams();
+    root.disposeMatrix?.();
+    root.disposeMatrix = null;
+    root.textContent = "正在查询回溯记录并校验时间线…";
+    try {
+      if (!date_start || !date_end || date_start > date_end) throw Error("请选择有效日期范围");
+      const params = { date_start, date_end };
+      const {anr_replay: data} = await queryDatasetsDirect(["anr_replay"], params);
+      if (!isCurrent()) return;
+      if (!Array.isArray(data.rows) || data.truncated) throw Error("未取得完整结果，请缩短时间范围");
+      const rows = data.rows.map(row => Array.isArray(row)
+        ? Object.fromEntries(data.columns.map((key,i) => [key,row[i]])) : row);
+      const result = await window.AnrReplay.prepare(rows);
+      if (isCurrent()) window.AnrReplay.render(root, result, date_start, date_end);
+    } catch (error) {
+      if (isCurrent()) root.textContent = "未能加载回溯，请检查日期后重新运行查询。";
+      throw error;
+    }
+  },
   frame: loadFrame,
   startup: loadStartup,
   messages: loadMessages,
@@ -1323,7 +1345,19 @@ const LOADERS = {
   tracking: loadTracking,
 };
 
-let currentSection = "anr";
+let currentSection = location.hash === "#replay" ? "replay" : "anr";
+// Replay includes today's in-progress UTC partition. Keep the CPU snapshot dates intact.
+const savedRanges = new Map();
+function selectRange(section) {
+  const key = section === "replay" ? "replay" : "default";
+  const saved = savedRanges.get(key);
+  if (saved) {
+    $("startDate").value = saved.start;
+    $("endDate").value = saved.end;
+  } else setQuickRange(7);
+  document.querySelectorAll("#quickRange .quick-chip").forEach(chip =>
+    chip.classList.toggle("active", chip.dataset.days === (saved ? saved.days : "7")));
+}
 const sectionRequests = new Map();
 
 async function runSection(name, { force = false, silent = false } = {}) {
@@ -1376,6 +1410,16 @@ async function runSection(name, { force = false, silent = false } = {}) {
 }
 
 function switchSection(name) {
+  if ((currentSection === "replay") !== (name === "replay")) {
+    savedRanges.set(currentSection === "replay" ? "replay" : "default", {
+      start: $("startDate").value, end: $("endDate").value,
+      days: document.querySelector("#quickRange .active")?.dataset.days,
+    });
+    currentSection = name;
+    selectRange(name);
+    setStatus("");
+    if (state.loadedSections[name]) setDataStatus("ok", "Clickstream · Android");
+  }
   currentSection = name;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.section === name));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `sec-${name}`));
@@ -1397,6 +1441,13 @@ function beijingDate(daysFromToday) {
 
 function setQuickRange(days) {
   state.dateRangeMode = "quick";
+  if (currentSection === "replay") {
+    const today = new Date().toISOString().slice(0,10);
+    $("startDate").value = new Date(Date.parse(today) - (days-1)*86400000).toISOString().slice(0,10);
+    $("endDate").value = today;
+    state.dateRangeMode = "custom";
+    return;
+  }
   $("startDate").value = beijingDate(-days);
   $("endDate").value = beijingDate(-1);
   state.dateRangeMode = "custom";

@@ -91,7 +91,7 @@ def main():
     if len(source) < 44 or "anr_payload" not in source or "anr_details" not in source:
         raise ValueError("manifest dataset inventory is incomplete")
     queries = {name: {"sql": render(sql, {**params, **defaults})[0], "params": render(sql, {**params, **defaults})[1]}
-               for name, sql in source.items()}
+               for name, sql in source.items() if name != "anr_replay"}
     if args.snapshot_etl:
         for kind in ("all", "canonical", "candidate"):
             sql, used = render(source["anr_page"], {

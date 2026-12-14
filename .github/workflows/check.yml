@@ -20,6 +20,8 @@ jobs:
         run: |
           node --check app.js
           node --check anr-loader.js
+          node --check anr-replay.js
+          node --check anr-replay-view.js
           node --check anr-dashboard.js
           node --check prefetch-cache.js
       - name: Run JavaScript tests
