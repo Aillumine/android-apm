@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Emochi Android 质量大盘</title>
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="anr-replay.css" />
   <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
 </head>
 
@@ -25,6 +26,9 @@
         </button>
         <button class="nav-item active" data-section="anr">
           <span class="nav-ico">🔎</span> ANR归因
+        </button>
+        <button class="nav-item" data-section="replay">
+          <span class="nav-ico">⏱️</span> ANR 行为回溯
         </button>
         <button class="nav-item" data-section="frame">
           <span class="nav-ico">🎞️</span> 流畅度
@@ -202,6 +206,8 @@
       <section id="sec-anr" class="view active">
         <iframe id="anrFrame" class="anr-frame" title="ANR归因看板" hidden></iframe>
       </section>
+
+      <section id="sec-replay" class="view" aria-label="ANR 行为回溯"></section>
 
       <!-- 流畅度 -->
       <section id="sec-frame" class="view">
@@ -935,6 +941,9 @@
 
   <script src="async-query.js"></script>
   <script src="prefetch-cache.js"></script>
+  <script src="anr-loader.js"></script>
+  <script src="anr-replay.js"></script>
+  <script src="anr-replay-view.js"></script>
   <script src="app.js"></script>
 </body>
 

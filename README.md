@@ -37,3 +37,11 @@ node --check anr-loader.js
 node --test tests/*.test.mjs
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
+
+## ANR 行为回溯
+
+从「ANR 行为回溯」进入，直接打开页面时也支持 `#replay`。回溯默认查询含当天的 7 个 UTC 入库日，事件列表按北京时间展示系统退出时间。切回其他页面会恢复之前的日期。数据集 `anr_replay` 仅按需查询，不进入每日预取或 Git。部署时需包含 anr-loader.js、anr-replay.js、anr-replay-view.js 和 anr-replay.css。
+
+口径来自 [聊天页回溯方案](https://kaonai.feishu.cn/wiki/XQC0wIDwhiEgEykHWvdc8H8MnSh) 和 [Android PR 1866](https://github.com/FlowGPT/emochi-android/pull/1866)。统计 Android 主包 app_crash 中带 chat_tl_status 的 ANR，事件 ID 去重。保留窗口内状态总量，最多取最近 300 起 attached 和 partial 事件的诊断字段。先校验分片、CRC32、协议和行数，再按估算基准回推。诊断正文失败只影响该起的堆栈和日志，不丢弃有效行为。
+
+操作涉及率分母是筛选后的可解码时间线数。滑动计开始，编辑计输入批次。路径取最后一次操作所在会话末尾至多三步，合并连续同类操作。部分时间线和未写盘尾部可能缺步。主线程提示只匹配栈顶附近的特征。仅 process_time_correlated 的 longMsg 可用于联合排查，同进程未匹配日志单独呈现。操作频率不代表卡顿风险或因果。
