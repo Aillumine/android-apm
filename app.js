@@ -3,7 +3,7 @@ const SLUG = "android-apm";
 const SECTION_META = {
   stability: { title: "稳定性", desc: "前台崩溃与 ANR 分离口径、按版本与机型下钻" },
   replay: { title: "ANR 行为回溯", desc: "聊天页 · 操作轨迹与主线程诊断" },
-  anr: { title: "ANR归因", desc: "高 CPU 来源与分类查询" },
+  anr: { title: "ANR预警与归因", desc: "顶部比较最近 7 日变化，日期筛选用于下方 CPU 归因" },
   frame: { title: "流畅度", desc: "app_frame_performance 卡顿率分布、最卡页面与版本对比（1% 采样）" },
   startup: { title: "冷启动", desc: "process→onCreate、onCreate 方法体、到上报点的总耗时" },
   messages: { title: "收发消息", desc: "回复完成率、首字与总耗时分位、失败原因与网络类型（1% 采样）" },
@@ -231,6 +231,7 @@ function escapeHtml(v) {
 function setStatus(msg, kind = "info") {
   const el = $("globalStatus");
   if (!msg) {
+    el.replaceChildren();
     el.className = "status-bar hidden";
     return;
   }
@@ -339,7 +340,7 @@ function clearSectionLoading(name) {
   (SECTION_CHARTS[name] || []).forEach((id) => {
     const dom = $(id);
     if (!dom) return;
-    const inst = echarts.getInstanceByDom(dom);
+    const inst = window.echarts?.getInstanceByDom(dom);
     if (inst) inst.hideLoading();
   });
 }
@@ -1246,24 +1247,31 @@ async function loadPayment(isCurrent) {
 
 // ---------- navigation & bootstrap ----------
 
+let cancelPendingAnr;
 function loadAnr(isCurrent) {
+  cancelPendingAnr?.();
+  const params = dateParams();
+  if (!params.date_start || !params.date_end || params.date_start > params.date_end) {
+    throw new Error("请选择有效的起止日期");
+  }
   const previous = $("anrFrame");
   const frame = previous.cloneNode(false);
   frame.removeAttribute("id");
   frame.loading = "eager";
   frame.hidden = false;
   frame.style.cssText = "position:absolute;visibility:hidden;pointer-events:none";
-  const params = dateParams();
   const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const query = new URLSearchParams({
     date_start: params.date_start,
-    date_end: params.date_end || params.date_start,
+    date_end: params.date_end,
     request_id: requestId,
   });
   frame.dataset.anrRequestId = requestId;
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => finish(new Error("ANR 数据加载超时")), 5 * 60 * 1000);
+    cancelPendingAnr = () => finish();
     function finish(error) {
+      cancelPendingAnr = null;
       clearTimeout(timeout);
       window.removeEventListener("message", onMessage);
       if (error || !isCurrent()) {
@@ -1281,6 +1289,13 @@ function loadAnr(isCurrent) {
     function onMessage(event) {
       if (event.source !== frame.contentWindow || event.origin !== location.origin) return;
       if (event.data?.source !== "android-apm-anr" || event.data.requestId !== requestId) return;
+      if (!isCurrent()) return finish();
+      if (event.data.phase === "loading") return;
+      if (event.data.phase === "unavailable" && state.anrViewStatus?.phase === "ready") {
+        return finish(new Error(event.data.message + " 仍显示上次结果。"));
+      }
+      if (event.data.phase === "ready" && (event.data.dateStart !== params.date_start ||
+          event.data.dateEnd !== params.date_end)) return finish(new Error("返回日期不匹配"));
       if (event.data.view) applyAnrViewStatus(event.data);
       finish(event.data.error ? new Error(event.data.error) : null);
     }
@@ -1295,11 +1310,12 @@ function applyAnrViewStatus(metadata) {
   state.anrViewStatus = metadata;
   if (currentSection !== "anr") return;
   const phase = metadata.phase || "ready";
-  const fallback = "CPU 归因预取";
-  const stale = phase === "ready" && metadata.dateEnd < beijingDate(-1);
-  const message = metadata.message || fallback;
+  const message = metadata.message || "CPU 归因";
+  if (phase === "ready") {
+    $("pageDesc").textContent = `下方 CPU 归因日期为 ${metadata.dateStart} 至 ${metadata.dateEnd}，顶部预警独立选择对比窗口`;
+  }
   setDataStatus(phase === "loading" ? "loading" : phase === "unavailable" ? "error" : "ok",
-    stale ? `最新预取尚未发布 · ${message}` : message);
+    message);
 }
 
 // Receive the final snapshot status after the iframe is visible.
@@ -1374,12 +1390,20 @@ async function runSection(name, { force = false, silent = false } = {}) {
   const cached = !state.bypassSnapshot && (name === "stability"
     ? window.ApmPrefetch?.lookup(["crash_overview", "crash_daily", "crash_breakdown"], params)
     : window.ApmPrefetch?.covers(name, params));
-  if (!cached && !silent && currentSection === name) {
+  if ((!cached || name === "anr") && !silent && currentSection === name) {
     if (!hasResults) {
       showSectionLoading(name);
       showSectionSkeleton(name);
     }
-    setStatus(hasResults ? "查询中，当前显示上次结果…" : "查询中…");
+    if (name === "anr") {
+      const old = state.anrViewStatus;
+      const retained = old?.phase === "ready" ? `，当前显示 ${old.dateStart} 至 ${old.dateEnd} 的旧数据` : "";
+      setStatus(`CPU 归因数据正在更新中（${params.date_start} 至 ${params.date_end}）${retained}`);
+      const progress = document.createElement("progress");
+      progress.setAttribute("aria-label", "CPU 归因数据正在更新中");
+      progress.style.cssText = "display:block;width:100%;height:8px;margin-top:6px;accent-color:#2563eb";
+      $("globalStatus").append(progress);
+    } else setStatus(hasResults ? "查询中，当前显示上次结果…" : "查询中…");
     setDataStatus("loading", "查询中…");
   }
   const startedAt = Date.now();
@@ -1410,6 +1434,7 @@ async function runSection(name, { force = false, silent = false } = {}) {
 }
 
 function switchSection(name) {
+  if (name !== currentSection) setStatus("");
   if ((currentSection === "replay") !== (name === "replay")) {
     savedRanges.set(currentSection === "replay" ? "replay" : "default", {
       start: $("startDate").value, end: $("endDate").value,
@@ -1456,6 +1481,7 @@ function setQuickRange(days) {
 function invalidateAll() {
   state.loadedSections = {};
   sectionRequests.clear();
+  cancelPendingAnr?.();
   for (const name of Object.keys(LOADERS)) clearSectionLoading(name);
 }
 
@@ -1551,17 +1577,9 @@ window.addEventListener("resize", resizeAll);
 
 async function bootstrap() {
   setQuickRange(7);
+  const initialRange = JSON.stringify(dateParams());
   await window.ApmPrefetch?.load();
-  const cpuRange = window.ApmPrefetch?.info()?.cpuRange;
-  if (currentSection === "anr" &&
-      /^\d{4}-\d{2}-\d{2}$/.test(cpuRange?.date_start ?? "") &&
-      /^\d{4}-\d{2}-\d{2}$/.test(cpuRange?.date_end ?? "") &&
-      Date.parse(cpuRange.date_end) - Date.parse(cpuRange.date_start) === 6 * 86400000 &&
-      cpuRange.date_end < $("endDate").value) {
-    $("startDate").value = cpuRange.date_start;
-    $("endDate").value = cpuRange.date_end;
-    document.querySelectorAll("#quickRange .quick-chip").forEach(chip => chip.classList.remove("active"));
-  }
+  if (sectionRequests.size || initialRange !== JSON.stringify(dateParams())) return;
   await switchSection(currentSection);
   if (!state.bypassSnapshot) {
     for (const name of Object.keys(LOADERS)) {

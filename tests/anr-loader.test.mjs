@@ -141,3 +141,33 @@ test("cached body shards keep fingerprint validation and retry after a missing i
   // Independent decode must continue rejecting mismatched records.
   await assert.rejects(window.AnrAttribution.decodeEvent([row], second), /标识不一致/);
 });
+
+test("a missing snapshot queries the selected range and waits for chart load", async () => {
+  const messages = [], requests = [];
+  const { payload } = fixture();
+  const evidence = JSON.stringify(Object.fromEntries(payload.map(p => [p.event_param_key, p.event_param_value])));
+  const row = { event_id: "event-1", event_date: "2026-12-10", event_timestamp: 1796947200000,
+    eligible: 1, app_version: "2.2.16", os_version: "16", evidence };
+  const window = { parent: { postMessage: data => messages.push(data) },
+    DatasageAsyncQuery: { resolveDataset: async data => data } };
+  const script = new Promise((resolve, reject) => {
+    runInNewContext(readFileSync(new URL("../anr-loader.js", import.meta.url), "utf8"), {
+      window, URLSearchParams, AbortSignal, Blob, DecompressionStream, TextDecoder, Uint8Array, Date, Intl, atob,
+      location: { search: "?date_start=2026-12-08&date_end=2026-12-14", origin: "https://example.com" },
+      document: { getElementById: () => ({ append: () => reject(Error("unexpected error")) }),
+        createElement: () => ({}), querySelectorAll: () => [], body: { append: resolve } },
+      fetch: async (url, opts) => {
+        if (url.startsWith("prefetch/")) return { ok: false, status: 404 };
+        requests.push(JSON.parse(opts.body));
+        return { ok: true, json: async () => ({ datasets: { anr_cpu_range: { rows: [row] } } }) };
+      },
+    });
+  });
+  const chart = await script;
+  assert.deepEqual(requests, [{ datasets: ["anr_cpu_range"], date_start: "2026-12-08", date_end: "2026-12-14" }]);
+  assert.deepEqual(messages.map(m => m.phase), ["loading"]);
+  chart.onload();
+  assert.equal(messages.at(-1).phase, "ready");
+  assert.equal(messages.at(-1).samples, 3);
+  assert.match(await window.readAnrLongMsg("event-1"), /ANR in com.flow.mobile/);
+});

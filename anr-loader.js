@@ -292,7 +292,8 @@
 
   async function readSnapshot(path) {
     if (!/^prefetch\/anr\/[a-zA-Z0-9_.-]+\.json\.gz$/.test(path)) throw new Error("无效的 CPU 快照路径");
-    const range = `${dateStart}_${dateEnd}`;
+    const snapshotRange = /(?:^|\/)(\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2})\.json\.gz$/.exec(path)?.[1];
+    const range = snapshotRange || `${dateStart}_${dateEnd}`;
     const bodyAsset = /(?:bodies-[a-f0-9]{20}|-bodies-index)\.json\.gz$/.test(path);
     const archiveVersion = bodyAsset ? null : archivedCpuRanges.has(range) ? 33 : (range === "2026-11-16_2026-11-22" ? 37 : null);
     const target = archiveVersion
@@ -364,6 +365,54 @@
     window.readAnrLongMsg = async id => (await window.readAnrBody(id)).longmsg;
   }
 
+  async function liveCpu() {
+    status.textContent = `正在查询 ${dateStart} 至 ${dateEnd} 的 CPU 归因…`;
+    const response = await fetch("/api/views/android-apm/query", {
+      method: "POST", signal: AbortSignal.timeout(90000), credentials: "include", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ datasets: ["anr_cpu_range"], date_start: dateStart, date_end: dateEnd }),
+    });
+    if (!response.ok) throw new Error(`实时归因查询失败 (HTTP ${response.status})`);
+    const result = await window.DatasageAsyncQuery.resolveDataset((await response.json()).datasets?.anr_cpu_range);
+    const rows = rowsOf(result);
+    const eligible = Number(rows[0]?.eligible ?? 0);
+    if (result.truncated || rows.length !== Math.min(300, eligible) ||
+        new Set(rows.map(row => row.event_id)).size !== rows.length) throw new Error("实时归因结果不完整");
+    const data = { events: {}, samples: [], anrEvents: {}, meta: { cpuMin: 1, inputEvents: rows.length, invalidEvents: 0, unsupportedVersions: 0 } };
+    for (const row of rows) {
+      const { event_id, event_date, event_timestamp } = row;
+      const day = String(event_date).slice(0, 10);
+      if (!event_id || day < dateStart || day > dateEnd) throw new Error("归因事件日期或标识异常");
+      try {
+        const values = JSON.parse(row.evidence);
+        if (!["captured", "missing_main_stack"].includes(values.anr_status)) throw new Error("非关联事件");
+        const payload = Object.entries(values).map(([event_param_key, event_param_value]) =>
+          ({ event_id, event_date, event_timestamp, event_param_key, event_param_value }));
+        const item = await build(payload, [{ event_id, event_timestamp, platform: "Android",
+          app_info_json: JSON.stringify({ id: "com.flow.mobile", version: row.app_version }),
+          device_json: JSON.stringify({ operating_system_version: row.os_version }) }]);
+        if (!item.meta.events) { data.meta.unsupportedVersions++; continue; }
+        Object.assign(data.events, item.events);
+        Object.assign(data.anrEvents, item.anrEvents);
+        data.samples.push(...item.samples);
+      } catch { data.meta.invalidEvents++; }
+    }
+    data.meta.events = Object.keys(data.events).length;
+    if (!data.meta.events && data.meta.invalidEvents) throw new Error("未能校验归因日志");
+    data.meta.samples = data.samples.length;
+    data.samples.sort((a, b) => a.eventTime.localeCompare(b.eventTime) || a.eventId.localeCompare(b.eventId));
+    return { schema: 1, dateStart, dateEnd, data, live: true, eligible };
+  }
+
+  async function selectedCpu() {
+    try {
+      return await readSnapshot(`prefetch/anr/${dateStart}_${dateEnd}.json.gz`);
+    } catch (error) {
+      if (error.name === "TimeoutError" || error.name === "AbortError") throw error;
+      if (dateStart < "2026-11-10") throw new Error("该区间没有可用快照，实时归因支持 2026-11-10 起的数据");
+      return liveCpu();
+    }
+  }
+
   async function start() {
     const controls = document.querySelectorAll("#anrLegacy input, #anrLegacy select");
     controls.forEach(control => { control.disabled = true; });
@@ -372,16 +421,19 @@
     tellParent("", { view: "cpu", phase: "loading", dateStart, dateEnd, message: status.textContent });
     try {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStart || "") || !/^\d{4}-\d{2}-\d{2}$/.test(dateEnd || "") || dateStart > dateEnd) throw new Error("日期参数无效，请从主看板选择日期");
-      const cached = await readSnapshot(`prefetch/anr/${dateStart}_${dateEnd}.json.gz`);
+      // Warning failures must not block the existing CPU attribution view.
+      window.AnrAlertsView?.start({ dateEnd, readSnapshot });
+      const cached = await selectedCpu();
       if (cached.schema !== 1 || cached.dateStart !== dateStart || cached.dateEnd !== dateEnd) throw new Error("CPU 预取日期不匹配");
       const data = cached.data;
       if (!data?.meta || !data.events || !data.anrEvents || !Array.isArray(data.samples) || Number(data.meta.events) !== Object.keys(data.events).length) throw new Error("CPU 预取结构或事件计数无效");
-      connectSnapshot(data);
+      if (cached.live) window.readAnrLongMsg = async id => data.events[id].longmsg;
+      else connectSnapshot(data);
       window.DATA = data;
       const source = document.getElementById("anrSnapshotSource");
       const generated = data.meta.generated_at || cached.generated_at;
-      const provenance = archivedCpuRanges.has(`${dateStart}_${dateEnd}`) ? "已发布 v33 历史归档" : "已发布 CPU 归因预取";
-      const detail = `${provenance} · ${dateStart} 至 ${dateEnd} · ${Number(data.meta.events).toLocaleString()} 起有日志事件 · ${data.samples.length.toLocaleString()} 条首屏 CPU 采样${generated ? ` · 生成于 ${generated}` : " · 生成时间未提供"}`;
+      const provenance = cached.live ? `实时查询 · 按事件 ID 抽样 ${data.meta.inputEvents}/${cached.eligible} 起` : archivedCpuRanges.has(`${dateStart}_${dateEnd}`) ? "已发布 v33 历史归档" : "已发布 CPU 归因预取";
+      const detail = `${provenance} · ${dateStart} 至 ${dateEnd} · ${Number(data.meta.events).toLocaleString()} 起有日志事件 · ${data.samples.length.toLocaleString()} 条首屏 CPU 采样${generated ? ` · 生成于 ${generated}` : ""}`;
       source.textContent = detail; source.hidden = false;
       const coverage = data.meta.inputEvents == null ? "" : ` 输入 ${Number(data.meta.inputEvents).toLocaleString()} 起；正文校验失败 ${Number(data.meta.invalidEvents || 0).toLocaleString()} 起；版本不在归因范围 ${Number(data.meta.unsupportedVersions || 0).toLocaleString()} 起。`;
       document.getElementById("anrFoot").textContent = `${detail}。${coverage}${data.meta.conflicts ? `另有 ${data.meta.conflicts} 起日志冲突，未计入统计。` : ""}此处仅统计已关联的日志。`;
@@ -400,8 +452,8 @@
     } catch (error) {
       status.hidden = false;
       const reason = error.name === "TimeoutError" || error.name === "AbortError"
-        ? "CPU 预取读取超时" : error.message;
-      status.textContent = `${reason}。可重试，或选择已发布快照的日期。`;
+        ? (status.textContent.startsWith("正在查询") ? "CPU 归因查询超时" : "CPU 预取读取超时") : error.message;
+      status.textContent = `${reason}。请重试或调整日期。`;
       const retry = document.createElement("button");
       retry.type = "button";
       retry.textContent = "重试 CPU 归因";

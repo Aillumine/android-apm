@@ -8,7 +8,7 @@ Every App-owned CPU row has `本 App 进程与线程` as its primary category. A
 
 The default range is the previous seven completed Beijing calendar dates. At 08:00 Asia/Shanghai, the scheduled task first prepares the five stability datasets and `anr_summary`. Re-run `scripts/prepare_prefetch.py` with the summary's `--snapshot-etl` to render the three first-page queries against that same watermark. Save validated results and their SQL hashes under `prefetch/runs/YYYYMMDD/results/`. Publish the light snapshot first. Publish the CPU snapshot and its overview independently once all referenced shards are verified.
 
-The browser loads `prefetch/latest.json.gz` with a timeout. The ANR home page selects the most recent published CPU snapshot and shows its actual dates. Selecting a different range loads its CPU snapshot. The attribution view offers a retry if the snapshot cannot be read.
+The browser loads `prefetch/latest.json.gz` with a timeout. The ANR home page keeps the selected dates. CPU attribution uses an exact snapshot when available. For missing snapshots starting on or after 2026-11-10, anr_cpu_range samples up to 300 eligible events by stable event ID hash across the selected range. The panel reports sample size and eligible count. The warning panel has its own comparison window. The previous result remains visible during refresh and on failure.
 
 The scheduled executor needs approved DataSage query and publish access. If an unattended run denies a required approval, retain the last confirmed snapshot and record the run as failed. Confirm scheduled recovery from a run that generates and publishes a new date range and serves it on the production page.
 

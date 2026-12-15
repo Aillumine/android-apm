@@ -1,5 +1,6 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ANR 高 CPU 来源与分类查询</title>
+<link rel="stylesheet" href="anr-alerts.css">
 <style>
 :root{font:14px/1.48 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#183047;background:#f3f7fb}*{box-sizing:border-box}
 body{margin:0 auto;max-width:1600px;padding:26px 24px 70px}h1{font-size:28px;margin:0 0 8px}h2{font-size:21px;margin:30px 0 12px}h3{font-size:16px}p{margin:8px 0;color:#52697f;max-width:1250px}
@@ -34,6 +35,17 @@ mark.hot{background:#e3323e;color:#fff;padding:1px 2px;border-radius:3px;font-we
 @media(max-width:750px){.categoryrow{grid-template-columns:minmax(110px,1fr) 70px;gap:7px}.categorytrack{grid-column:1/-1;grid-row:2}}
 .notice[hidden]{display:none}body{max-width:none;padding:20px 18px 50px}
 </style></head><body>
+<section id="anrAlerts" class="anr-alerts" aria-labelledby="alertTitle">
+<div class="alert-heading"><div><h2 id="alertTitle"><span aria-hidden="true">↗</span>ANR 7 日变化预警</h2><p id="alertRanges">近 7 日与前 7 日对比</p></div><label>对比窗口<select id="alertWindow"><option value="latest">最新已发布的 7 日预警</option><option value="selected">归因所选日期截至 7 日</option></select></label></div>
+<span id="alertFreshness" class="alert-freshness">读取中</span><div id="alertScope" class="alert-small">独立于下方 CPU 归因筛选；不同日期和缺失基线均会明确标记。</div>
+<div id="alertLoading" class="alert-loading" role="status" aria-live="polite">正在读取预警数据…</div>
+<div id="alertContent" hidden>
+<div class="alert-stats"><div class="alert-stat"><span id="alertTotalLabel">上报 ANR 总数</span><strong id="alertTotal">—</strong><small id="alertTotalBefore"></small></div><div class="alert-stat"><span>用于特征分析的日志</span><strong id="alertLogTotal">—</strong><small id="alertCoverage"></small></div><div class="alert-stat risk"><span>↗ 明显增长</span><strong id="alertUpCount">—</strong><small>优先排查的变化项</small></div><div class="alert-stat better"><span>↘ 明显下降</span><strong id="alertDownCount">—</strong><small>数量减少的变化项</small></div></div>
+<div id="alertDimensionTabs" class="alert-tabs" aria-label="预警维度"><button type="button" data-dimension="all" aria-pressed="true">全部重点</button><button type="button" data-dimension="stack" aria-pressed="false">堆栈特征</button><button type="button" data-dimension="trigger" aria-pressed="false">ANR 类型</button><button type="button" data-dimension="thread" aria-pressed="false">线程</button><button type="button" data-dimension="activity" aria-pressed="false">Activity</button><button type="button" data-dimension="component" aria-pressed="false">触发细分</button><button type="button" data-dimension="category" aria-pressed="false">CPU 来源</button></div>
+<div class="alert-columns"><section class="alert-column"><h3 id="alertUpTitle">↗ 明显增长</h3><div id="alertUpRows" class="alert-rows"></div></section><section class="alert-column down"><h3 id="alertDownTitle">↘ 明显下降</h3><div id="alertDownRows" class="alert-rows"></div></section></div>
+<div id="alertCaveat" class="alert-caveat"></div><p id="alertRule" class="alert-small"></p>
+<details class="alert-all"><summary>查看全部变化与版本明细</summary><div class="alert-all-controls"><div><select id="alertDirection" aria-label="变化方向"><option value="all">全部方向</option><option value="up">仅增长</option><option value="down">仅下降</option><option value="flat">持平</option></select> <input id="alertSearch" type="search" aria-label="搜索预警项" placeholder="搜索名称、Activity 或线程"></div><span id="alertAllCount"></span></div><div id="alertAllRows" class="alert-all-rows"></div><button id="alertShowMore" class="alert-more" type="button">展开前 100 项</button></details>
+</div></section>
 <section id="anrLegacy">
 <header><h1>ANR归因看板：高 CPU 来源与分类查询</h1><p>将高 CPU 来源合并为 10 类；按占比排序的横向柱状图可筛选原始 CPU 行和完整 ANR 日志。</p></header><div id="anrLoadStatus" class="notice" role="status">正在读取所选日期的 ANR 数据…</div>
 <div id="anrSnapshotSource" class="notice" hidden></div>
@@ -67,4 +79,7 @@ mark.hot{background:#e3323e;color:#fff;padding:1px 2px;border-radius:3px;font-we
 <div class="foot" id="anrFoot">CPU 归因使用所选日期已发布的预取；展开事件后按需读取单条正文。</div>
 </section>
 <script src="anr-categories.js"></script>
+<script src="anr-alerts.js"></script>
+<script src="anr-alerts-view.js"></script>
+<script src="async-query.js"></script>
 <script src="anr-loader.js"></script></body></html>

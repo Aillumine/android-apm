@@ -3733,3 +3733,33 @@ datasets:
       GROUP BY b.tl_status, b.status_total, b.group_total, b.event_id, b.event_date, b.event_timestamp,
                b.app_version, b.model, b.device_key, b.etl_time
       ORDER BY b.event_timestamp DESC, b.event_id DESC
+  anr_cpu_range:
+    cache_ttl: 300
+    params: [date_start, date_end]
+    sql: |
+      WITH ranked AS (
+        SELECT v.event_id, v.event_date, v.event_timestamp, v.event_params,
+               GET_JSON_STRING(v.app_info, '$.version') AS app_version,
+               GET_JSON_STRING(v.device, '$.operating_system_version') AS os_version,
+               ROW_NUMBER() OVER (PARTITION BY v.event_id ORDER BY v.ingest_timestamp DESC,
+                 v.etl_time DESC, v.event_timestamp DESC, MD5(CAST(v.event_params AS STRING)) DESC) AS rn
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android' AND v.event_name = 'app_crash'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+          AND COALESCE(v.event_id, '') <> '' AND v.event_timestamp > 0
+      ), sampled AS (
+        SELECT *, COUNT(*) OVER () AS eligible
+        FROM ranked WHERE rn = 1
+          AND GET_JSON_STRING(event_params, '$.exit_reason') = 'anr'
+          AND GET_JSON_STRING(event_params, '$.anr_status') IN ('captured','missing_main_stack')
+          AND COALESCE(GET_JSON_STRING(event_params, '$.anr_data_v1_000'), '') <> ''
+        ORDER BY MD5(event_id), event_id LIMIT 300
+      )
+      SELECT s.event_id, s.event_date, s.event_timestamp, s.app_version, s.os_version, s.eligible,
+             CONCAT('{', ARRAY_JOIN(ARRAY_AGG(CONCAT('"', j.`key`, '":', JSON_STRING(j.`value`))), ','), '}') AS evidence
+      FROM sampled s, LATERAL JSON_EACH(s.event_params) j
+      WHERE j.`key` IN ('anr_status','device_ram_mb') OR j.`key` REGEXP '^anr_data_v1_[0-9]{3}$'
+      GROUP BY s.event_id, s.event_date, s.event_timestamp, s.app_version, s.os_version, s.eligible
