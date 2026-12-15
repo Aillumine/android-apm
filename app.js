@@ -127,7 +127,7 @@ async function exportDatasetResult(name, params) {
 
 // ANR metadata and one-event bodies are bounded SQL datasets. Never export a full range.
 window.queryAnrDatasets = async function(names, params) {
-  const allowed = new Set(["anr_summary", "anr_page", "anr_event_body"]);
+  const allowed = new Set(["anr_summary", "anr_page", "anr_event_body", "anr_cpu_range"]);
   if (!Array.isArray(names) || !names.length || names.some(name => !allowed.has(name))) {
     throw new Error("Unsupported bounded ANR dataset");
   }

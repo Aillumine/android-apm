@@ -367,12 +367,10 @@
 
   async function liveCpu() {
     status.textContent = `正在查询 ${dateStart} 至 ${dateEnd} 的 CPU 归因…`;
-    const response = await fetch("/api/views/android-apm/query", {
-      method: "POST", signal: AbortSignal.timeout(90000), credentials: "include", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ datasets: ["anr_cpu_range"], date_start: dateStart, date_end: dateEnd }),
+    // The report host resolves the published view in the top-level dashboard.
+    const { anr_cpu_range: result } = await window.parent.queryAnrDatasets(["anr_cpu_range"], {
+      date_start: dateStart, date_end: dateEnd,
     });
-    if (!response.ok) throw new Error(`实时归因查询失败 (HTTP ${response.status})`);
-    const result = await window.DatasageAsyncQuery.resolveDataset((await response.json()).datasets?.anr_cpu_range);
     const rows = rowsOf(result);
     const eligible = Number(rows[0]?.eligible ?? 0);
     if (result.truncated || rows.length !== Math.min(300, eligible) ||

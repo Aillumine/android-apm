@@ -148,19 +148,20 @@ test("a missing snapshot queries the selected range and waits for chart load", a
   const evidence = JSON.stringify(Object.fromEntries(payload.map(p => [p.event_param_key, p.event_param_value])));
   const row = { event_id: "event-1", event_date: "2026-12-10", event_timestamp: 1796947200000,
     eligible: 1, app_version: "2.2.16", os_version: "16", evidence };
-  const window = { parent: { postMessage: data => messages.push(data) },
-    DatasageAsyncQuery: { resolveDataset: async data => data } };
+  const window = { parent: {
+    postMessage: data => messages.push(data),
+    queryAnrDatasets: async (datasets, params) => {
+      requests.push({ datasets: Array.from(datasets), ...params });
+      return { anr_cpu_range: { rows: [row] } };
+    },
+  } };
   const script = new Promise((resolve, reject) => {
     runInNewContext(readFileSync(new URL("../anr-loader.js", import.meta.url), "utf8"), {
       window, URLSearchParams, AbortSignal, Blob, DecompressionStream, TextDecoder, Uint8Array, Date, Intl, atob,
       location: { search: "?date_start=2026-12-08&date_end=2026-12-14", origin: "https://example.com" },
       document: { getElementById: () => ({ append: () => reject(Error("unexpected error")) }),
         createElement: () => ({}), querySelectorAll: () => [], body: { append: resolve } },
-      fetch: async (url, opts) => {
-        if (url.startsWith("prefetch/")) return { ok: false, status: 404 };
-        requests.push(JSON.parse(opts.body));
-        return { ok: true, json: async () => ({ datasets: { anr_cpu_range: { rows: [row] } } }) };
-      },
+      fetch: async () => ({ ok: false, status: 404 }),
     });
   });
   const chart = await script;
