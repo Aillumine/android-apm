@@ -1537,6 +1537,13 @@ function setQuickRange(days) {
   state.dateRangeMode = "custom";
 }
 
+function invalidateSection(name) {
+  delete state.loadedSections[name];
+  sectionRequests.delete(name);
+  if (name === "anr") cancelPendingAnr?.();
+  clearSectionLoading(name);
+}
+
 function invalidateAll() {
   state.loadedSections = {};
   sectionRequests.clear();
@@ -1552,7 +1559,8 @@ document.querySelectorAll("#quickRange .quick-chip").forEach((chip) => {
   chip.addEventListener("click", () => {
     document.querySelectorAll("#quickRange .quick-chip").forEach((c) => c.classList.toggle("active", c === chip));
     setQuickRange(Number(chip.dataset.days));
-    invalidateAll();
+    if (LIVE_SECTIONS.has(currentSection)) invalidateSection(currentSection);
+    else invalidateAll();
     runSection(currentSection, { force: true });
   });
 });
@@ -1565,8 +1573,12 @@ document.querySelectorAll("#quickRange .quick-chip").forEach((chip) => {
 });
 
 $("refreshBtn").addEventListener("click", () => {
-  state.bypassSnapshot = true;
-  invalidateAll();
+  if (LIVE_SECTIONS.has(currentSection)) {
+    invalidateSection(currentSection);
+  } else {
+    state.bypassSnapshot = true;
+    invalidateAll();
+  }
   runSection(currentSection, { force: true });
 });
 

@@ -57,6 +57,39 @@ class PrefetchTest(unittest.TestCase):
         self.assertIn("$.model_name') = 'Sumi'", datasets["model_rollout_sumi_failed"])
         for name in ("model_rollout_stream_result", "model_rollout_first_render", "model_rollout_chat_error"):
             self.assertIn("(pre-2113)", datasets[name], name)
+            self.assertIn("WHEN g.model_route_kind = 'degraded' THEN 0" if name != "model_rollout_chat_error"
+                          else "WHEN e.model_route_kind = 'degraded' THEN 0", datasets[name], name)
+            self.assertIn("COUNT(*) OVER () AS total_groups", datasets[name], name)
+
+        # Completed-only latency predicates & observation-level pooled legacy baselines
+        stream_sql = datasets["model_rollout_stream_result"]
+        self.assertIn("CASE WHEN result = 'completed' AND first_content_ms >= 0 THEN first_content_ms END", stream_sql)
+        self.assertIn("CASE WHEN result = 'completed' AND total_ms >= 0 THEN total_ms END", stream_sql)
+        self.assertIn("legacy_pool AS (", stream_sql)
+        self.assertIn("legacy_pool_p90_first_content_ms", stream_sql)
+        self.assertIn("total_degraded_streams", stream_sql)
+
+        render_sql = datasets["model_rollout_first_render"]
+        self.assertIn("legacy_pool AS (", render_sql)
+        self.assertIn("legacy_pool_p90_first_chunk_ms", render_sql)
+
+        # Error join aligns all 4 cutover dimensions
+        err_sql = datasets["model_rollout_chat_error"]
+        for col in ("s.app_version = e.app_version", "s.model = e.model",
+                    "s.model_plugin_id = e.model_plugin_id", "s.model_route_kind = e.model_route_kind"):
+            self.assertIn(col, err_sql)
+
+        # Anomaly summary orders P0 first and carries full population totals
+        anom_sql = datasets["model_rollout_anomaly_summary"]
+        self.assertIn("total_p0_events", anom_sql)
+        self.assertIn("total_anomaly_events", anom_sql)
+        self.assertIn("total_groups", anom_sql)
+        self.assertIn("'remote_rollback'", anom_sql)
+
+        # Image datasets carry population totals alongside bounded rows
+        for name in ("model_rollout_image_result", "model_rollout_sumi_display", "model_rollout_sumi_failed"):
+            self.assertIn("total_all_events", datasets[name], name)
+            self.assertIn("total_groups", datasets[name], name)
 
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp) / "queries.json"

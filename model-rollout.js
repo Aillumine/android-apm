@@ -103,8 +103,15 @@
     return sb.localeCompare(sa);
   }
 
-  function evaluateAnomalies(summaryInput, recentInput) {
-    const summaryRows = normalizeRows(summaryInput).map((row) => {
+  function evaluateAnomalies(summaryInput, recentInput, opts = {}) {
+    const usePopulationTotals = opts.usePopulationTotals !== false;
+    const rawSummary = normalizeRows(summaryInput);
+    const sqlTotalEvents = usePopulationTotals && rawSummary.length ? num(rawSummary[0].total_anomaly_events) : null;
+    const sqlTotalP0 = usePopulationTotals && rawSummary.length ? num(rawSummary[0].total_p0_events) : null;
+    const sqlTotalP1 = usePopulationTotals && rawSummary.length ? num(rawSummary[0].total_p1_events) : null;
+    const sqlTotalGroups = usePopulationTotals && rawSummary.length ? num(rawSummary[0].total_groups) : null;
+
+    const summaryRows = rawSummary.map((row) => {
       const anomalyType = str(row.anomaly_type, "unknown");
       const severity = classifyAnomalySeverity(anomalyType);
       return {
@@ -164,20 +171,20 @@
 
     recentRows.sort((a, b) => b.event_timestamp - a.event_timestamp || b.event_id.localeCompare(a.event_id));
 
-    let totalEvents = 0;
-    let p0Events = 0;
-    let p1Events = 0;
+    let summedTotal = 0;
+    let summedP0 = 0;
+    let summedP1 = 0;
     let sumDimUsers = 0;
     let maxSingleDimUsers = 0;
     const byTypeMap = new Map();
     const byPluginMap = new Map();
 
     for (const row of summaryRows) {
-      totalEvents += row.anomaly_events;
+      summedTotal += row.anomaly_events;
       sumDimUsers += row.affected_users;
       if (row.affected_users > maxSingleDimUsers) maxSingleDimUsers = row.affected_users;
-      if (row.severity === "p0") p0Events += row.anomaly_events;
-      else if (row.severity === "p1") p1Events += row.anomaly_events;
+      if (row.severity === "p0") summedP0 += row.anomaly_events;
+      else if (row.severity === "p1") summedP1 += row.anomaly_events;
 
       const tEntry = byTypeMap.get(row.anomaly_type) || {
         anomaly_type: row.anomaly_type,
@@ -201,13 +208,52 @@
       byPluginMap.set(row.plugin_id, pEntry);
     }
 
-    if (totalEvents === 0 && recentRows.length > 0) {
-      for (const row of recentRows) {
-        totalEvents += 1;
-        if (row.severity === "p0") p0Events += 1;
-        else if (row.severity === "p1") p1Events += 1;
+    // Recent rows must never be ignored when summary is incomplete or truncated.
+    const recentByType = new Map();
+    const recentByPlugin = new Map();
+    let recentP0 = 0;
+    let recentP1 = 0;
+    for (const row of recentRows) {
+      if (row.severity === "p0") recentP0 += 1;
+      else if (row.severity === "p1") recentP1 += 1;
+      recentByType.set(row.anomaly_type, (recentByType.get(row.anomaly_type) || 0) + 1);
+      const rp = recentByPlugin.get(row.plugin_id) || { p0: 0, p1: 0, total: 0 };
+      rp.total += 1;
+      if (row.severity === "p0") rp.p0 += 1;
+      else if (row.severity === "p1") rp.p1 += 1;
+      recentByPlugin.set(row.plugin_id, rp);
+    }
+
+    for (const [anomalyType, recentCount] of recentByType.entries()) {
+      const severity = classifyAnomalySeverity(anomalyType);
+      const existing = byTypeMap.get(anomalyType);
+      if (!existing) {
+        byTypeMap.set(anomalyType, {
+          anomaly_type: anomalyType,
+          severity,
+          events: recentCount,
+          maxUsers: 0,
+        });
+      } else if (recentCount > existing.events) {
+        existing.events = recentCount;
       }
     }
+    for (const [pluginId, counts] of recentByPlugin.entries()) {
+      const existing = byPluginMap.get(pluginId);
+      if (!existing) {
+        byPluginMap.set(pluginId, { plugin_id: pluginId, ...counts });
+      } else {
+        existing.p0 = Math.max(existing.p0, counts.p0);
+        existing.p1 = Math.max(existing.p1, counts.p1);
+        existing.total = Math.max(existing.total, counts.total, existing.p0 + existing.p1);
+      }
+    }
+
+    const p0Events = Math.max(summedP0, sqlTotalP0 ?? 0, recentP0);
+    const p1Events = Math.max(summedP1, sqlTotalP1 ?? 0, recentP1);
+    const totalEvents = Math.max(summedTotal, sqlTotalEvents ?? 0, recentRows.length, p0Events + p1Events);
+    const totalGroups = Math.max(summaryRows.length, sqlTotalGroups ?? 0);
+    const summaryTruncated = Boolean(usePopulationTotals && sqlTotalGroups != null && sqlTotalGroups > summaryRows.length);
 
     const recentDistinctDevices = new Set(recentRows.map((r) => r.device_key).filter(Boolean)).size;
     const status = p0Events > 0 ? "p0" : p1Events > 0 ? "p1" : "ok";
@@ -225,6 +271,8 @@
       sumDimUsers,
       maxSingleDimUsers,
       recentDistinctDevices,
+      totalGroups,
+      summaryTruncated,
       byType,
       byPlugin,
       summary: summaryRows,
@@ -243,11 +291,11 @@
     return { diffMs, ratio, regressed };
   }
 
-  function weightedAverage(rows, valueKey, weightKey) {
+  function weightedRateAverage(rows, rateKey, weightKey) {
     let weightedSum = 0;
     let totalWeight = 0;
     for (const row of rows) {
-      const val = num(row[valueKey]);
+      const val = num(row[rateKey]);
       const w = numOrZero(row[weightKey]);
       if (val != null && w > 0) {
         weightedSum += val * w;
@@ -257,27 +305,115 @@
     return totalWeight > 0 ? weightedSum / totalWeight : null;
   }
 
-  function buildBaseline(legacyRows, weightKey, metricKeys) {
-    if (!legacyRows.length) return null;
-    if (legacyRows.length === 1) {
-      const single = legacyRows[0];
-      const out = { [weightKey]: numOrZero(single[weightKey]) };
-      for (const k of metricKeys) out[k] = num(single[k]);
-      return out;
+  // Percentiles cannot be recovered by averaging group quantiles. Use a single exact legacy cohort,
+  // or SQL's observation-level pooled legacy baseline; otherwise suppress percentile comparison.
+  function resolveStreamLegacyBaseline(row, legacyAll) {
+    const exactLegacy = legacyAll.filter((l) => l.model_plugin_id === row.model_plugin_id);
+    if (exactLegacy.length === 1) {
+      const single = exactLegacy[0];
+      return {
+        source: "exact",
+        latencyAvailable: true,
+        streams: single.streams,
+        completed_rate: single.completed_rate,
+        p50_first_content_ms: single.p50_first_content_ms,
+        p90_first_content_ms: single.p90_first_content_ms,
+        p50_total_ms: single.p50_total_ms,
+        p90_total_ms: single.p90_total_ms,
+      };
     }
-    const out = { [weightKey]: legacyRows.reduce((s, r) => s + numOrZero(r[weightKey]), 0) };
-    for (const k of metricKeys) out[k] = weightedAverage(legacyRows, k, weightKey);
-    return out;
+    if (legacyAll.length === 1) {
+      const single = legacyAll[0];
+      return {
+        source: "group_single",
+        latencyAvailable: true,
+        streams: single.streams,
+        completed_rate: single.completed_rate,
+        p50_first_content_ms: single.p50_first_content_ms,
+        p90_first_content_ms: single.p90_first_content_ms,
+        p50_total_ms: single.p50_total_ms,
+        p90_total_ms: single.p90_total_ms,
+      };
+    }
+    if (row.legacy_pool_streams != null && row.legacy_pool_streams > 0) {
+      return {
+        source: "sql_pool",
+        latencyAvailable: true,
+        streams: row.legacy_pool_streams,
+        completed_rate: row.legacy_pool_completed_rate,
+        p50_first_content_ms: row.legacy_pool_p50_first_content_ms,
+        p90_first_content_ms: row.legacy_pool_p90_first_content_ms,
+        p50_total_ms: row.legacy_pool_p50_total_ms,
+        p90_total_ms: row.legacy_pool_p90_total_ms,
+      };
+    }
+    if (legacyAll.length > 1) {
+      return {
+        source: "rate_only",
+        latencyAvailable: false,
+        streams: legacyAll.reduce((s, r) => s + r.streams, 0),
+        completed_rate: weightedRateAverage(legacyAll, "completed_rate", "streams"),
+        p50_first_content_ms: null,
+        p90_first_content_ms: null,
+        p50_total_ms: null,
+        p90_total_ms: null,
+      };
+    }
+    return null;
+  }
+
+  function resolveFirstRenderLegacyBaseline(row, legacyAll) {
+    const exactLegacy = legacyAll.filter((l) => l.model_plugin_id === row.model_plugin_id);
+    if (exactLegacy.length === 1) {
+      const single = exactLegacy[0];
+      return {
+        source: "exact",
+        latencyAvailable: true,
+        renders: single.renders,
+        p50_first_chunk_ms: single.p50_first_chunk_ms,
+        p90_first_chunk_ms: single.p90_first_chunk_ms,
+        p50_first_content_ms: single.p50_first_content_ms,
+        p90_first_content_ms: single.p90_first_content_ms,
+      };
+    }
+    if (legacyAll.length === 1) {
+      const single = legacyAll[0];
+      return {
+        source: "group_single",
+        latencyAvailable: true,
+        renders: single.renders,
+        p50_first_chunk_ms: single.p50_first_chunk_ms,
+        p90_first_chunk_ms: single.p90_first_chunk_ms,
+        p50_first_content_ms: single.p50_first_content_ms,
+        p90_first_content_ms: single.p90_first_content_ms,
+      };
+    }
+    if (row.legacy_pool_renders != null && row.legacy_pool_renders > 0) {
+      return {
+        source: "sql_pool",
+        latencyAvailable: true,
+        renders: row.legacy_pool_renders,
+        p50_first_chunk_ms: row.legacy_pool_p50_first_chunk_ms,
+        p90_first_chunk_ms: row.legacy_pool_p90_first_chunk_ms,
+        p50_first_content_ms: row.legacy_pool_p50_first_content_ms,
+        p90_first_content_ms: row.legacy_pool_p90_first_content_ms,
+      };
+    }
+    if (legacyAll.length > 1) {
+      return {
+        source: "unavailable",
+        latencyAvailable: false,
+        renders: legacyAll.reduce((s, r) => s + r.renders, 0),
+        p50_first_chunk_ms: null,
+        p90_first_chunk_ms: null,
+        p50_first_content_ms: null,
+        p90_first_content_ms: null,
+      };
+    }
+    return null;
   }
 
   function evaluateStreamCutover(inputRows) {
-    const metricKeys = [
-      "completed_rate",
-      "p50_first_content_ms",
-      "p90_first_content_ms",
-      "p50_total_ms",
-      "p90_total_ms",
-    ];
     const latencySpecs = [
       ["p50_first_content_ms", "首字 P50"],
       ["p90_first_content_ms", "首字 P90"],
@@ -285,7 +421,20 @@
       ["p90_total_ms", "总耗时 P90"],
     ];
 
-    const normalized = normalizeRows(inputRows).map((row) => ({
+    const rawRows = normalizeRows(inputRows);
+    const populationTotals = rawRows.length ? {
+      totalAllStreams: num(rawRows[0].total_all_streams),
+      totalPost2113Streams: num(rawRows[0].total_post2113_streams),
+      totalDegradedStreams: num(rawRows[0].total_degraded_streams),
+      totalGroups: num(rawRows[0].total_groups),
+    } : {
+      totalAllStreams: null,
+      totalPost2113Streams: null,
+      totalDegradedStreams: null,
+      totalGroups: null,
+    };
+
+    const normalized = rawRows.map((row) => ({
       app_version: str(row.app_version, "unknown"),
       chat_service: str(row.chat_service, "(unknown)"),
       model_plugin_id: str(row.model_plugin_id, PRE_2113),
@@ -302,6 +451,12 @@
       p50_total_ms: num(row.p50_total_ms),
       p90_total_ms: num(row.p90_total_ms),
       exit_during_stream_ratio: num(row.exit_during_stream_ratio),
+      legacy_pool_streams: num(row.legacy_pool_streams),
+      legacy_pool_completed_rate: num(row.legacy_pool_completed_rate),
+      legacy_pool_p50_first_content_ms: num(row.legacy_pool_p50_first_content_ms),
+      legacy_pool_p90_first_content_ms: num(row.legacy_pool_p90_first_content_ms),
+      legacy_pool_p50_total_ms: num(row.legacy_pool_p50_total_ms),
+      legacy_pool_p90_total_ms: num(row.legacy_pool_p90_total_ms),
     }));
 
     const groups = new Map();
@@ -313,10 +468,9 @@
 
     const evaluatedGroups = [];
     const comparisons = [];
-    let totalStreams = 0;
-    let post2113Streams = 0;
-    let pre2113Streams = 0;
-    let degradedStreams = 0;
+    let visibleStreams = 0;
+    let visiblePost2113Streams = 0;
+    let visibleDegradedStreams = 0;
     let pluginStreams = 0;
     let legacyStreams = 0;
     let shadowStreams = 0;
@@ -326,15 +480,13 @@
     for (const groupRows of groups.values()) {
       const groupTotalStreams = groupRows.reduce((s, r) => s + r.streams, 0);
       const legacyAll = groupRows.filter((r) => r.model_route_kind === "legacy");
-      const groupLegacyBaseline = buildBaseline(legacyAll, "streams", metricKeys);
       const hasPost2113 = groupRows.some((r) => r.model_route_kind !== PRE_2113);
 
       let groupWorstSeverity = "ok";
       const annotatedGroup = groupRows.map((row) => {
-        totalStreams += row.streams;
-        if (row.model_route_kind === PRE_2113) pre2113Streams += row.streams;
-        else post2113Streams += row.streams;
-        if (row.model_route_kind === "degraded") degradedStreams += row.streams;
+        visibleStreams += row.streams;
+        if (row.model_route_kind !== PRE_2113) visiblePost2113Streams += row.streams;
+        if (row.model_route_kind === "degraded") visibleDegradedStreams += row.streams;
         else if (row.model_route_kind === "plugin") pluginStreams += row.streams;
         else if (row.model_route_kind === "legacy") legacyStreams += row.streams;
         else if (row.model_route_kind === "shadow") shadowStreams += row.streams;
@@ -346,6 +498,7 @@
         let baseline = null;
         let completedDelta = null;
         const latencyDeltas = {};
+        let latencyBaselineUnavailable = false;
 
         if (row.model_route_kind === "degraded" && row.streams > 0) {
           alerts.push({
@@ -356,11 +509,7 @@
         }
 
         if (row.model_route_kind === "plugin") {
-          const exactLegacy = legacyAll.filter((l) => l.model_plugin_id === row.model_plugin_id);
-          baseline = exactLegacy.length
-            ? buildBaseline(exactLegacy, "streams", metricKeys)
-            : groupLegacyBaseline;
-
+          baseline = resolveStreamLegacyBaseline(row, legacyAll);
           if (baseline) {
             if (row.completed_rate != null && baseline.completed_rate != null) {
               completedDelta = row.completed_rate - baseline.completed_rate;
@@ -372,18 +521,22 @@
                 });
               }
             }
-            for (const [key, label] of latencySpecs) {
-              const reg = isLatencyRegression(row[key], baseline[key]);
-              if (reg) {
-                latencyDeltas[key] = reg;
-                if (reg.regressed) {
-                  alerts.push({
-                    level: "warn",
-                    code: `latency_${key}`,
-                    text: `${label} +${Math.round(reg.diffMs)}ms (+${(reg.ratio * 100).toFixed(1)}%)`,
-                  });
+            if (baseline.latencyAvailable) {
+              for (const [key, label] of latencySpecs) {
+                const reg = isLatencyRegression(row[key], baseline[key]);
+                if (reg) {
+                  latencyDeltas[key] = reg;
+                  if (reg.regressed) {
+                    alerts.push({
+                      level: "warn",
+                      code: `latency_${key}`,
+                      text: `${label} +${Math.round(reg.diffMs)}ms (+${(reg.ratio * 100).toFixed(1)}%)`,
+                    });
+                  }
                 }
               }
+            } else {
+              latencyBaselineUnavailable = true;
             }
           }
         }
@@ -410,6 +563,7 @@
           baseline,
           completedDelta,
           latencyDeltas,
+          latencyBaselineUnavailable,
           alerts,
           severity,
         };
@@ -460,15 +614,21 @@
     );
 
     const rows = evaluatedGroups.flatMap((g) => g.rows);
+    const totalStreams = Math.max(visibleStreams, populationTotals.totalAllStreams ?? 0);
+    const post2113Streams = Math.max(visiblePost2113Streams, populationTotals.totalPost2113Streams ?? 0);
+    const degradedStreams = Math.max(visibleDegradedStreams, populationTotals.totalDegradedStreams ?? 0);
+    const totalGroups = Math.max(rows.length, populationTotals.totalGroups ?? 0);
+    const truncated = populationTotals.totalGroups != null && populationTotals.totalGroups > rows.length;
     const degradedShare = post2113Streams > 0 ? degradedStreams / post2113Streams : 0;
 
     return {
       rows,
       comparisons,
+      populationTotals,
       totals: {
         totalStreams,
         post2113Streams,
-        pre2113Streams,
+        pre2113Streams: Math.max(0, totalStreams - post2113Streams),
         degradedStreams,
         degradedShare,
         pluginStreams,
@@ -476,18 +636,14 @@
         shadowStreams,
         dangerCount,
         warnCount,
+        totalGroups,
+        truncated,
         regressionPairs: comparisons.filter((c) => c.severity !== "ok"),
       },
     };
   }
 
   function evaluateFirstRenderCutover(inputRows) {
-    const metricKeys = [
-      "p50_first_chunk_ms",
-      "p90_first_chunk_ms",
-      "p50_first_content_ms",
-      "p90_first_content_ms",
-    ];
     const latencySpecs = [
       ["p50_first_chunk_ms", "首包 P50"],
       ["p90_first_chunk_ms", "首包 P90"],
@@ -495,7 +651,20 @@
       ["p90_first_content_ms", "首字 P90"],
     ];
 
-    const normalized = normalizeRows(inputRows).map((row) => ({
+    const rawRows = normalizeRows(inputRows);
+    const populationTotals = rawRows.length ? {
+      totalAllRenders: num(rawRows[0].total_all_renders),
+      totalPost2113Renders: num(rawRows[0].total_post2113_renders),
+      totalDegradedRenders: num(rawRows[0].total_degraded_renders),
+      totalGroups: num(rawRows[0].total_groups),
+    } : {
+      totalAllRenders: null,
+      totalPost2113Renders: null,
+      totalDegradedRenders: null,
+      totalGroups: null,
+    };
+
+    const normalized = rawRows.map((row) => ({
       app_version: str(row.app_version, "unknown"),
       chat_service: str(row.chat_service, "(unknown)"),
       model_plugin_id: str(row.model_plugin_id, PRE_2113),
@@ -507,6 +676,11 @@
       p90_first_chunk_ms: num(row.p90_first_chunk_ms),
       p50_first_content_ms: num(row.p50_first_content_ms),
       p90_first_content_ms: num(row.p90_first_content_ms),
+      legacy_pool_renders: num(row.legacy_pool_renders),
+      legacy_pool_p50_first_chunk_ms: num(row.legacy_pool_p50_first_chunk_ms),
+      legacy_pool_p90_first_chunk_ms: num(row.legacy_pool_p90_first_chunk_ms),
+      legacy_pool_p50_first_content_ms: num(row.legacy_pool_p50_first_content_ms),
+      legacy_pool_p90_first_content_ms: num(row.legacy_pool_p90_first_content_ms),
     }));
 
     const groups = new Map();
@@ -518,23 +692,27 @@
 
     const evaluatedGroups = [];
     const comparisons = [];
-    let totalRenders = 0;
+    let visibleRenders = 0;
+    let visiblePost2113Renders = 0;
+    let visibleDegradedRenders = 0;
     let warnCount = 0;
     let dangerCount = 0;
 
     for (const groupRows of groups.values()) {
       const groupTotalRenders = groupRows.reduce((s, r) => s + r.renders, 0);
       const legacyAll = groupRows.filter((r) => r.model_route_kind === "legacy");
-      const groupLegacyBaseline = buildBaseline(legacyAll, "renders", metricKeys);
       const hasPost2113 = groupRows.some((r) => r.model_route_kind !== PRE_2113);
       let groupWorstSeverity = "ok";
 
       const annotated = groupRows.map((row) => {
-        totalRenders += row.renders;
+        visibleRenders += row.renders;
+        if (row.model_route_kind !== PRE_2113) visiblePost2113Renders += row.renders;
+        if (row.model_route_kind === "degraded") visibleDegradedRenders += row.renders;
         const smallSample = row.renders < THRESHOLDS.smallSampleStreams;
         const alerts = [];
         const latencyDeltas = {};
         let baseline = null;
+        let latencyBaselineUnavailable = false;
 
         if (row.model_route_kind === "degraded" && row.renders > 0) {
           alerts.push({
@@ -545,23 +723,24 @@
         }
 
         if (row.model_route_kind === "plugin") {
-          const exactLegacy = legacyAll.filter((l) => l.model_plugin_id === row.model_plugin_id);
-          baseline = exactLegacy.length
-            ? buildBaseline(exactLegacy, "renders", metricKeys)
-            : groupLegacyBaseline;
+          baseline = resolveFirstRenderLegacyBaseline(row, legacyAll);
           if (baseline) {
-            for (const [key, label] of latencySpecs) {
-              const reg = isLatencyRegression(row[key], baseline[key]);
-              if (reg) {
-                latencyDeltas[key] = reg;
-                if (reg.regressed) {
-                  alerts.push({
-                    level: "warn",
-                    code: `latency_${key}`,
-                    text: `${label} +${Math.round(reg.diffMs)}ms (+${(reg.ratio * 100).toFixed(1)}%)`,
-                  });
+            if (baseline.latencyAvailable) {
+              for (const [key, label] of latencySpecs) {
+                const reg = isLatencyRegression(row[key], baseline[key]);
+                if (reg) {
+                  latencyDeltas[key] = reg;
+                  if (reg.regressed) {
+                    alerts.push({
+                      level: "warn",
+                      code: `latency_${key}`,
+                      text: `${label} +${Math.round(reg.diffMs)}ms (+${(reg.ratio * 100).toFixed(1)}%)`,
+                    });
+                  }
                 }
               }
+            } else {
+              latencyBaselineUnavailable = true;
             }
           }
         }
@@ -583,10 +762,11 @@
           smallSample,
           baseline,
           latencyDeltas,
+          latencyBaselineUnavailable,
           alerts,
           severity,
         };
-        if (row.model_route_kind === "plugin" && baseline) {
+        if (row.model_route_kind === "plugin" && baseline && baseline.latencyAvailable) {
           comparisons.push({
             app_version: row.app_version,
             chat_service: row.chat_service,
@@ -628,15 +808,44 @@
       || b.plugin.renders - a.plugin.renders,
     );
 
+    const rows = evaluatedGroups.flatMap((g) => g.rows);
+    const totalRenders = Math.max(visibleRenders, populationTotals.totalAllRenders ?? 0);
+    const post2113Renders = Math.max(visiblePost2113Renders, populationTotals.totalPost2113Renders ?? 0);
+    const degradedRenders = Math.max(visibleDegradedRenders, populationTotals.totalDegradedRenders ?? 0);
+    const totalGroups = Math.max(rows.length, populationTotals.totalGroups ?? 0);
+    const truncated = populationTotals.totalGroups != null && populationTotals.totalGroups > rows.length;
+
     return {
-      rows: evaluatedGroups.flatMap((g) => g.rows),
+      rows,
       comparisons,
-      totals: { totalRenders, warnCount, dangerCount },
+      populationTotals,
+      totals: {
+        totalRenders,
+        post2113Renders,
+        degradedRenders,
+        warnCount,
+        dangerCount,
+        totalGroups,
+        truncated,
+      },
     };
   }
 
   function evaluateChatErrors(inputRows) {
-    const normalized = normalizeRows(inputRows).map((row) => ({
+    const rawRows = normalizeRows(inputRows);
+    const populationTotals = rawRows.length ? {
+      totalAllErrors: num(rawRows[0].total_all_errors),
+      totalPost2113Errors: num(rawRows[0].total_post2113_errors),
+      totalDegradedErrors: num(rawRows[0].total_degraded_errors),
+      totalGroups: num(rawRows[0].total_groups),
+    } : {
+      totalAllErrors: null,
+      totalPost2113Errors: null,
+      totalDegradedErrors: null,
+      totalGroups: null,
+    };
+
+    const normalized = rawRows.map((row) => ({
       app_version: str(row.app_version, "unknown"),
       model: str(row.model, "(unknown)"),
       model_plugin_id: str(row.model_plugin_id, PRE_2113),
@@ -652,24 +861,51 @@
       vpn_cnt: numOrZero(row.vpn_cnt),
     }));
 
-    const legacyMap = new Map();
+    // Match legacy baselines strictly on exact statusCode, preferring exact model_plugin_id.
+    const exactLegacyMap = new Map();
+    const statusLegacyGroups = new Map();
     for (const row of normalized) {
       if (row.model_route_kind !== "legacy") continue;
-      const key = `${row.app_version}\0${row.model}\0${row.failure_kind}\0${row.type}`;
-      const existing = legacyMap.get(key);
-      if (!existing || row.error_count > existing.error_count) legacyMap.set(key, row);
+      const exactKey = `${row.app_version}\0${row.model}\0${row.model_plugin_id}\0${row.failure_kind}\0${row.type}\0${row.statusCode}`;
+      if (!exactLegacyMap.has(exactKey)) exactLegacyMap.set(exactKey, row);
+
+      const statusKey = `${row.app_version}\0${row.model}\0${row.failure_kind}\0${row.type}\0${row.statusCode}`;
+      if (!statusLegacyGroups.has(statusKey)) statusLegacyGroups.set(statusKey, []);
+      statusLegacyGroups.get(statusKey).push(row);
     }
 
-    let totalErrors = 0;
-    let post2113Errors = 0;
-    let degradedErrors = 0;
+    function resolveLegacyErrorRate(row) {
+      const exactKey = `${row.app_version}\0${row.model}\0${row.model_plugin_id}\0${row.failure_kind}\0${row.type}\0${row.statusCode}`;
+      const exact = exactLegacyMap.get(exactKey);
+      if (exact) return exact.error_rate_vs_streams;
+
+      const statusKey = `${row.app_version}\0${row.model}\0${row.failure_kind}\0${row.type}\0${row.statusCode}`;
+      const candidates = statusLegacyGroups.get(statusKey);
+      if (!candidates || !candidates.length) return null;
+      if (candidates.length === 1) return candidates[0].error_rate_vs_streams;
+
+      // Pool across disjoint legacy model_plugin_id buckets sharing the exact same statusCode.
+      let totalErr = 0;
+      const streamsByPlugin = new Map();
+      for (const c of candidates) {
+        if (c.stream_count <= 0) return null;
+        totalErr += c.error_count;
+        streamsByPlugin.set(c.model_plugin_id, Math.max(streamsByPlugin.get(c.model_plugin_id) || 0, c.stream_count));
+      }
+      const totalStreams = [...streamsByPlugin.values()].reduce((s, n) => s + n, 0);
+      return totalStreams > 0 ? totalErr / totalStreams : null;
+    }
+
+    let visibleErrors = 0;
+    let visiblePost2113Errors = 0;
+    let visibleDegradedErrors = 0;
     let wsDisconnectedCnt = 0;
     let vpnCnt = 0;
 
     const rows = normalized.map((row) => {
-      totalErrors += row.error_count;
-      if (row.model_route_kind !== PRE_2113) post2113Errors += row.error_count;
-      if (row.model_route_kind === "degraded") degradedErrors += row.error_count;
+      visibleErrors += row.error_count;
+      if (row.model_route_kind !== PRE_2113) visiblePost2113Errors += row.error_count;
+      if (row.model_route_kind === "degraded") visibleDegradedErrors += row.error_count;
       wsDisconnectedCnt += row.ws_disconnected_cnt;
       vpnCnt += row.vpn_cnt;
 
@@ -679,10 +915,9 @@
         alerts.push({ level: "danger", code: "degraded_error", text: "degraded 降级路径错误" });
       }
       if (row.model_route_kind === "plugin" && row.error_rate_vs_streams != null) {
-        const key = `${row.app_version}\0${row.model}\0${row.failure_kind}\0${row.type}`;
-        const legacy = legacyMap.get(key);
-        if (legacy && legacy.error_rate_vs_streams != null) {
-          rateDelta = row.error_rate_vs_streams - legacy.error_rate_vs_streams;
+        const legacyRate = resolveLegacyErrorRate(row);
+        if (legacyRate != null) {
+          rateDelta = row.error_rate_vs_streams - legacyRate;
           if (rateDelta >= THRESHOLDS.completionDropPp - THRESHOLDS.epsilon) {
             alerts.push({
               level: "warn",
@@ -702,19 +937,47 @@
     });
 
     rows.sort((a, b) =>
-      Number(b.model_route_kind !== PRE_2113) - Number(a.model_route_kind !== PRE_2113)
+      Number(b.model_route_kind === "degraded") - Number(a.model_route_kind === "degraded")
+      || Number(b.model_route_kind !== PRE_2113) - Number(a.model_route_kind !== PRE_2113)
       || severityRank(a.severity) - severityRank(b.severity)
       || b.error_count - a.error_count,
     );
 
+    const totalErrors = Math.max(visibleErrors, populationTotals.totalAllErrors ?? 0);
+    const post2113Errors = Math.max(visiblePost2113Errors, populationTotals.totalPost2113Errors ?? 0);
+    const degradedErrors = Math.max(visibleDegradedErrors, populationTotals.totalDegradedErrors ?? 0);
+    const totalGroups = Math.max(rows.length, populationTotals.totalGroups ?? 0);
+    const truncated = populationTotals.totalGroups != null && populationTotals.totalGroups > rows.length;
+
     return {
       rows,
-      totals: { totalErrors, post2113Errors, degradedErrors, wsDisconnectedCnt, vpnCnt },
+      populationTotals,
+      totals: {
+        totalErrors,
+        post2113Errors,
+        degradedErrors,
+        wsDisconnectedCnt,
+        vpnCnt,
+        totalGroups,
+        truncated,
+      },
     };
   }
 
-  function summarizeImageMonitoring(resultInput, sumiDisplayInput, sumiFailedInput) {
-    const resultRows = normalizeRows(resultInput).map((row) => {
+  function summarizeImageMonitoring(resultInput, sumiDisplayInput, sumiFailedInput, opts = {}) {
+    const usePopulationTotals = opts.usePopulationTotals !== false;
+    const rawResult = normalizeRows(resultInput);
+    const rawDisplay = normalizeRows(sumiDisplayInput);
+    const rawFailed = normalizeRows(sumiFailedInput);
+
+    const sqlResultTotal = usePopulationTotals && rawResult.length ? num(rawResult[0].total_all_events) : null;
+    const sqlResultGroups = usePopulationTotals && rawResult.length ? num(rawResult[0].total_groups) : null;
+    const sqlDisplayTotal = usePopulationTotals && rawDisplay.length ? num(rawDisplay[0].total_all_events) : null;
+    const sqlDisplayGroups = usePopulationTotals && rawDisplay.length ? num(rawDisplay[0].total_groups) : null;
+    const sqlFailedTotal = usePopulationTotals && rawFailed.length ? num(rawFailed[0].total_all_events) : null;
+    const sqlFailedGroups = usePopulationTotals && rawFailed.length ? num(rawFailed[0].total_groups) : null;
+
+    const resultRows = rawResult.map((row) => {
       const modelName = str(row.model_name, "(unspecified)");
       const status = str(row.status, "unknown");
       const eventCount = numOrZero(row.event_count);
@@ -740,7 +1003,7 @@
       };
     });
 
-    const sumiDisplayRows = normalizeRows(sumiDisplayInput).map((row) => {
+    const sumiDisplayRows = rawDisplay.map((row) => {
       const isSuccess = str(row.is_success, "unknown");
       const eventCount = numOrZero(row.event_count);
       const statusRatio = num(row.status_ratio);
@@ -761,7 +1024,7 @@
       };
     });
 
-    const sumiFailedRows = normalizeRows(sumiFailedInput).map((row) => ({
+    const sumiFailedRows = rawFailed.map((row) => ({
       app_version: str(row.app_version, "unknown"),
       error_type: str(row.error_type, "unknown"),
       event_count: numOrZero(row.event_count),
@@ -769,16 +1032,19 @@
       share_within_version: num(row.share_within_version),
     }));
 
-    const totalResultEvents = resultRows.reduce((s, r) => s + r.event_count, 0);
+    const visibleResultEvents = resultRows.reduce((s, r) => s + r.event_count, 0);
+    const totalResultEvents = Math.max(visibleResultEvents, sqlResultTotal ?? 0);
     const aoiEvents = resultRows.filter((r) => r.isAoi).reduce((s, r) => s + r.event_count, 0);
     const sumiResultEvents = resultRows
       .filter((r) => r.model_name.toLowerCase() === "sumi")
       .reduce((s, r) => s + r.event_count, 0);
-    const sumiDisplayEvents = sumiDisplayRows.reduce((s, r) => s + r.event_count, 0);
+    const visibleDisplayEvents = sumiDisplayRows.reduce((s, r) => s + r.event_count, 0);
+    const sumiDisplayEvents = Math.max(visibleDisplayEvents, sqlDisplayTotal ?? 0);
     const sumiDisplaySuccessEvents = sumiDisplayRows
       .filter((r) => r.is_success === "true")
       .reduce((s, r) => s + r.event_count, 0);
-    const sumiFailedEvents = sumiFailedRows.reduce((s, r) => s + r.event_count, 0);
+    const visibleFailedEvents = sumiFailedRows.reduce((s, r) => s + r.event_count, 0);
+    const sumiFailedEvents = Math.max(visibleFailedEvents, sqlFailedTotal ?? 0);
 
     return {
       resultRows,
@@ -789,9 +1055,15 @@
         aoiEvents,
         sumiResultEvents,
         sumiDisplayEvents,
-        sumiDisplaySuccessRate: sumiDisplayEvents > 0 ? sumiDisplaySuccessEvents / sumiDisplayEvents : null,
+        sumiDisplaySuccessRate: visibleDisplayEvents > 0 ? sumiDisplaySuccessEvents / visibleDisplayEvents : null,
         sumiFailedEvents,
         sumiClientResultSuppressed: sumiResultEvents === 0,
+        resultTotalGroups: Math.max(resultRows.length, sqlResultGroups ?? 0),
+        resultTruncated: Boolean(usePopulationTotals && sqlResultGroups != null && sqlResultGroups > resultRows.length),
+        displayTotalGroups: Math.max(sumiDisplayRows.length, sqlDisplayGroups ?? 0),
+        displayTruncated: Boolean(usePopulationTotals && sqlDisplayGroups != null && sqlDisplayGroups > sumiDisplayRows.length),
+        failedTotalGroups: Math.max(sumiFailedRows.length, sqlFailedGroups ?? 0),
+        failedTruncated: Boolean(usePopulationTotals && sqlFailedGroups != null && sqlFailedGroups > sumiFailedRows.length),
       },
     };
   }

@@ -263,7 +263,8 @@
     const totalRegressionAlerts = stream.totals.warnCount + firstRender.totals.warnCount;
     const totalDegradedAlerts = stream.totals.dangerCount + firstRender.totals.dangerCount + chatError.totals.degradedErrors;
     const hasPost2113Data = stream.totals.post2113Streams > 0
-      || firstRender.rows.some((r) => r.model_route_kind !== api.PRE_2113)
+      || firstRender.totals.post2113Renders > 0
+      || chatError.totals.post2113Errors > 0
       || anomalies.totalEvents > 0;
     const post2113Coverage = stream.totals.totalStreams > 0
       ? stream.totals.post2113Streams / stream.totals.totalStreams
@@ -381,7 +382,7 @@
             <button type="button" class="info-dot"
               data-tip="健康基线 = 0，全量去重严禁采样。<strong>P0 标红</strong>：<code>degraded_or_quarantined</code>、<code>soundstage_tts_quarantined</code>、<code>exclusive_degraded</code>、<code>captured_dispatch_failed</code>、<code>shadow_mismatch</code>、<code>remote_rollback</code>；<strong>P1 标黄</strong>：<code>exclusive_malformed</code>、<code>soundstage_tts_rejected</code>。">i</button>
           </div>
-          <span class="panel-sub">共 ${fmtInt(anomalies.summary.length)} 个维度组合 · 覆盖 <code>vanilla-v2</code> / <code>default-text-route</code> / <code>sumi</code> / <code>aoi</code> / <code>mur</code> / <code>captured</code></span>
+          <span class="panel-sub">共 ${fmtInt(anomalies.summary.length)}${anomalies.summaryTruncated ? ` / 全量 ${fmtInt(anomalies.totalGroups)} 组（已按 P0 优先截断展示，顶部计数为全量）` : " 个维度组合"} · 覆盖 <code>vanilla-v2</code> / <code>default-text-route</code> / <code>sumi</code> / <code>aoi</code> / <code>mur</code> / <code>captured</code></span>
         </div>
         <div class="table-scroll">
           <table class="grid-table mr-table">
@@ -495,9 +496,9 @@
       <div class="panel wide">
         <div class="panel-head">
           <div class="panel-title">
-            <h2>终态与耗时切流明细（${fmtInt(stream.rows.length)} 组）</h2>
+            <h2>终态与耗时切流明细（${fmtInt(stream.rows.length)}${stream.totals.truncated ? ` / ${fmtInt(stream.totals.totalGroups)}` : ""} 组）</h2>
           </div>
-          <span class="panel-sub">按「PR #2113+ 优先 → 告警严重度 → 同版本同模型聚合」排序，<code>degraded</code> / <code>plugin</code> / <code>legacy</code> 相邻排布方便直接横比</span>
+          <span class="panel-sub">按「degraded 红线 → PR #2113+ → 告警严重度 → 同版本同模型聚合」排序${stream.totals.truncated ? " · 明细已截断至 500 组，顶部覆盖率与 degraded 占比基于全量窗口统计" : ""}</span>
         </div>
         <div class="table-scroll">
           <table class="grid-table mr-table">
@@ -531,7 +532,7 @@
                   <td>${fmtPct(r.other_failed_ratio, 2)}</td>
                   <td>
                     <span>${fmtMs(r.p50_first_content_ms)} / <b>${fmtMs(r.p90_first_content_ms)}</b></span>
-                    ${r.latencyDeltas.p90_first_content_ms ? `<small class="mr-subcell">P90 ${fmtLatencyDelta(r.latencyDeltas.p90_first_content_ms)}</small>` : ""}
+                    ${r.latencyDeltas.p90_first_content_ms ? `<small class="mr-subcell">P90 ${fmtLatencyDelta(r.latencyDeltas.p90_first_content_ms)}</small>` : (r.latencyBaselineUnavailable ? '<small class="mr-subcell">多 legacy 基线需 SQL 池化分位</small>' : "")}
                   </td>
                   <td>
                     <span>${fmtMs(r.p50_total_ms)} / <b>${fmtMs(r.p90_total_ms)}</b></span>
@@ -566,7 +567,7 @@
       <div class="panel wide">
         <div class="panel-head">
           <div class="panel-title">
-            <h2>首包 / 首字耗时明细（${fmtInt(firstRender.rows.length)} 组）</h2>
+            <h2>首包 / 首字耗时明细（${fmtInt(firstRender.rows.length)}${firstRender.totals.truncated ? ` / ${fmtInt(firstRender.totals.totalGroups)}` : ""} 组）</h2>
           </div>
         </div>
         <div class="table-scroll">
@@ -601,7 +602,7 @@
                   <td>
                     ${r.latencyDeltas.p90_first_chunk_ms ? `<div>首包P90 ${fmtLatencyDelta(r.latencyDeltas.p90_first_chunk_ms)}</div>` : ""}
                     ${r.latencyDeltas.p90_first_content_ms ? `<div>首字P90 ${fmtLatencyDelta(r.latencyDeltas.p90_first_content_ms)}</div>` : ""}
-                    ${!r.latencyDeltas.p90_first_chunk_ms && !r.latencyDeltas.p90_first_content_ms ? "—" : ""}
+                    ${!r.latencyDeltas.p90_first_chunk_ms && !r.latencyDeltas.p90_first_content_ms ? (r.latencyBaselineUnavailable ? '<span class="muted">基线不可合并</span>' : "—") : ""}
                   </td>
                 </tr>`).join("") : `<tr><td colspan="13" class="placeholder">当前筛选区间暂无 chat_stream_first_render 数据</td></tr>`}
             </tbody>
@@ -621,7 +622,7 @@
       <div class="panel wide">
         <div class="panel-head">
           <div class="panel-title">
-            <h2>错误切流明细（${fmtInt(chatError.rows.length)} 组）</h2>
+            <h2>错误切流明细（${fmtInt(chatError.rows.length)}${chatError.totals.truncated ? ` / ${fmtInt(chatError.totals.totalGroups)}` : ""} 组）</h2>
             <button type="button" class="info-dot"
               data-tip="左关联同 <code>app_version × model(=chat_service) × model_plugin_id × model_route_kind</code> 的 <code>chat_stream_result</code> 计算 <code>error_rate_vs_streams</code>。发送阶段在建流前即失败的场景可能无对应 stream（关联流数为 0，错误率显示 —）。">i</button>
           </div>
@@ -685,9 +686,9 @@
       <div class="panel wide">
         <div class="panel-head">
           <div class="panel-title">
-            <h2>生图结果主表（<code>chat_image_generate_result</code> · ${fmtInt(image.resultRows.length)} 行）</h2>
+            <h2>生图结果主表（<code>chat_image_generate_result</code> · ${fmtInt(image.resultRows.length)}${image.totals.resultTruncated ? ` / ${fmtInt(image.totals.resultTotalGroups)}` : ""} 行）</h2>
           </div>
-          <span class="panel-sub">窗口函数按 <code>app_version × model_name</code> 计算 <code>status_ratio</code> · Aoi 样本 ${fmtInt(image.totals.aoiEvents)} 条${image.totals.sumiClientResultSuppressed ? " · 主表无 Sumi 行（客户端有意抑制，见下方 Sumi 辅表）" : ""}</span>
+          <span class="panel-sub">窗口函数按 <code>app_version × model_name</code> 计算 <code>status_ratio</code> · 合计 ${fmtInt(image.totals.totalResultEvents)} 条 · Aoi 样本 ${fmtInt(image.totals.aoiEvents)} 条${image.totals.sumiClientResultSuppressed ? " · 主表无 Sumi 行（客户端有意抑制，见下方 Sumi 辅表）" : ""}</span>
         </div>
         <div class="table-scroll">
           <table class="grid-table mr-table">
@@ -720,7 +721,7 @@
             <div class="panel-title">
               <h2>Sumi 辅表 1：展示结果（<code>chat_image_display_result</code>）</h2>
             </div>
-            <span class="panel-sub"><code>model_name = 'Sumi'</code> · 合计 ${fmtInt(image.totals.sumiDisplayEvents)} 次${image.totals.sumiDisplaySuccessRate != null ? ` · 展示成功率 ${fmtPct(image.totals.sumiDisplaySuccessRate, 2)}` : ""}</span>
+            <span class="panel-sub"><code>model_name = 'Sumi'</code> · 合计 ${fmtInt(image.totals.sumiDisplayEvents)} 次${image.totals.displayTruncated ? `（明细展示前 ${fmtInt(image.sumiDisplayRows.length)} / ${fmtInt(image.totals.displayTotalGroups)} 行）` : ""}${image.totals.sumiDisplaySuccessRate != null ? ` · 展示成功率 ${fmtPct(image.totals.sumiDisplaySuccessRate, 2)}` : ""}</span>
           </div>
           <div class="table-scroll">
             <table class="grid-table mr-table">
@@ -748,7 +749,7 @@
             <div class="panel-title">
               <h2>Sumi 辅表 2：生图失败归因（<code>chat_image_generate_failed</code>）</h2>
             </div>
-            <span class="panel-sub"><code>model_name = 'Sumi'</code> · 经 <code>ImageGenerationFailureCategory</code> 归一的 <code>error_type</code> · 合计 ${fmtInt(image.totals.sumiFailedEvents)} 次</span>
+            <span class="panel-sub"><code>model_name = 'Sumi'</code> · 经 <code>ImageGenerationFailureCategory</code> 归一的 <code>error_type</code> · 合计 ${fmtInt(image.totals.sumiFailedEvents)} 次${image.totals.failedTruncated ? `（明细展示前 ${fmtInt(image.sumiFailedRows.length)} / ${fmtInt(image.totals.failedTotalGroups)} 行）` : ""}</span>
           </div>
           <div class="table-scroll">
             <table class="grid-table mr-table">
@@ -777,6 +778,8 @@
     const pluginId = String(filters.pluginId || "").trim();
     const routeKind = String(filters.routeKind || "").trim();
     const hidePre2113 = Boolean(filters.hidePre2113);
+    const hasDimFilters = Boolean(appVersion || pluginId || routeKind || hidePre2113);
+    const hasVersionFilter = Boolean(appVersion);
 
     const matchDim = (row, pluginField, routeField) => {
       if (appVersion && row.app_version !== appVersion) return false;
@@ -794,11 +797,14 @@
     };
 
     const filteredRaw = api.filterDatasets(raw, filters);
-    const anomalies = api.evaluateAnomalies(filteredRaw.anomalySummary, filteredRaw.anomalyRecent);
+    const anomalies = api.evaluateAnomalies(filteredRaw.anomalySummary, filteredRaw.anomalyRecent, {
+      usePopulationTotals: !hasDimFilters,
+    });
     const image = api.summarizeImageMonitoring(
       filteredRaw.imageResult,
       filteredRaw.sumiDisplay,
       filteredRaw.sumiFailed,
+      { usePopulationTotals: !hasVersionFilter },
     );
 
     // Preserve baseline deltas & degraded share computed on full cohorts before route/plugin slicing.
@@ -808,9 +814,12 @@
       && (!pluginId || c.model_plugin_id === pluginId)
       && (!routeKind || routeKind === "plugin" || routeKind === "legacy"),
     );
-    const totalStreams = streamRows.reduce((s, r) => s + r.streams, 0);
-    const post2113Streams = streamRows.filter((r) => r.model_route_kind !== api.PRE_2113).reduce((s, r) => s + r.streams, 0);
-    const degradedStreams = streamRows.filter((r) => r.model_route_kind === "degraded").reduce((s, r) => s + r.streams, 0);
+    const visibleStreams = streamRows.reduce((s, r) => s + r.streams, 0);
+    const visiblePost2113Streams = streamRows.filter((r) => r.model_route_kind !== api.PRE_2113).reduce((s, r) => s + r.streams, 0);
+    const visibleDegradedStreams = streamRows.filter((r) => r.model_route_kind === "degraded").reduce((s, r) => s + r.streams, 0);
+    const totalStreams = hasDimFilters ? visibleStreams : baseEvaluated.stream.totals.totalStreams;
+    const post2113Streams = hasDimFilters ? visiblePost2113Streams : baseEvaluated.stream.totals.post2113Streams;
+    const degradedStreams = hasDimFilters ? visibleDegradedStreams : baseEvaluated.stream.totals.degradedStreams;
     const stream = {
       rows: streamRows,
       comparisons: streamComparisons,
@@ -818,7 +827,7 @@
         ...baseEvaluated.stream.totals,
         totalStreams,
         post2113Streams,
-        pre2113Streams: totalStreams - post2113Streams,
+        pre2113Streams: Math.max(0, totalStreams - post2113Streams),
         degradedStreams,
         degradedShare: post2113Streams > 0 ? degradedStreams / post2113Streams : 0,
         dangerCount: streamRows.filter((r) => r.severity === "danger").length,
@@ -832,23 +841,31 @@
       && (!pluginId || c.model_plugin_id === pluginId)
       && (!routeKind || routeKind === "plugin" || routeKind === "legacy"),
     );
+    const visibleRenders = renderRows.reduce((s, r) => s + r.renders, 0);
+    const visiblePost2113Renders = renderRows.filter((r) => r.model_route_kind !== api.PRE_2113).reduce((s, r) => s + r.renders, 0);
     const firstRender = {
       rows: renderRows,
       comparisons: renderComparisons,
       totals: {
-        totalRenders: renderRows.reduce((s, r) => s + r.renders, 0),
+        ...baseEvaluated.firstRender.totals,
+        totalRenders: hasDimFilters ? visibleRenders : baseEvaluated.firstRender.totals.totalRenders,
+        post2113Renders: hasDimFilters ? visiblePost2113Renders : baseEvaluated.firstRender.totals.post2113Renders,
         dangerCount: renderRows.filter((r) => r.severity === "danger").length,
         warnCount: renderRows.filter((r) => r.severity === "warn").length,
       },
     };
 
     const errorRows = baseEvaluated.chatError.rows.filter((r) => matchDim(r, "model_plugin_id", "model_route_kind"));
+    const visibleErrors = errorRows.reduce((s, r) => s + r.error_count, 0);
+    const visiblePost2113Errors = errorRows.filter((r) => r.model_route_kind !== api.PRE_2113).reduce((s, r) => s + r.error_count, 0);
+    const visibleDegradedErrors = errorRows.filter((r) => r.model_route_kind === "degraded").reduce((s, r) => s + r.error_count, 0);
     const chatError = {
       rows: errorRows,
       totals: {
-        totalErrors: errorRows.reduce((s, r) => s + r.error_count, 0),
-        post2113Errors: errorRows.filter((r) => r.model_route_kind !== api.PRE_2113).reduce((s, r) => s + r.error_count, 0),
-        degradedErrors: errorRows.filter((r) => r.model_route_kind === "degraded").reduce((s, r) => s + r.error_count, 0),
+        ...baseEvaluated.chatError.totals,
+        totalErrors: hasDimFilters ? visibleErrors : baseEvaluated.chatError.totals.totalErrors,
+        post2113Errors: hasDimFilters ? visiblePost2113Errors : baseEvaluated.chatError.totals.post2113Errors,
+        degradedErrors: hasDimFilters ? visibleDegradedErrors : baseEvaluated.chatError.totals.degradedErrors,
         wsDisconnectedCnt: errorRows.reduce((s, r) => s + r.ws_disconnected_cnt, 0),
         vpnCnt: errorRows.reduce((s, r) => s + r.vpn_cnt, 0),
       },

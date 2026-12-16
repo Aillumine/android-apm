@@ -3806,6 +3806,29 @@ datasets:
           AND v.event_name = 'chat_model_plugin_anomaly'
           AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
           AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+      ),
+      grouped AS (
+        SELECT
+          event_date,
+          app_version,
+          plugin_id,
+          route_kind,
+          anomaly_type,
+          stage,
+          param_event_name AS event_name,
+          reason,
+          error_class,
+          COUNT(*) AS anomaly_events,
+          COUNT(DISTINCT user_key) AS affected_users,
+          COALESCE(MAX(active_leases), 0) AS max_active_leases,
+          COALESCE(SUM(stale_drops), 0) AS sum_stale_drops,
+          COALESCE(SUM(degraded_delta), 0) AS sum_degraded_delta,
+          COALESCE(MAX(degraded_count), 0) AS max_degraded_count,
+          COALESCE(SUM(mismatch_count), 0) AS sum_mismatch_count,
+          COALESCE(SUM(isolated_failure_count), 0) AS sum_isolated_failures
+        FROM dedup
+        WHERE rn = 1
+        GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
       )
       SELECT
         event_date,
@@ -3814,21 +3837,35 @@ datasets:
         route_kind,
         anomaly_type,
         stage,
-        param_event_name AS event_name,
+        event_name,
         reason,
         error_class,
-        COUNT(*) AS anomaly_events,
-        COUNT(DISTINCT user_key) AS affected_users,
-        COALESCE(MAX(active_leases), 0) AS max_active_leases,
-        COALESCE(SUM(stale_drops), 0) AS sum_stale_drops,
-        COALESCE(SUM(degraded_delta), 0) AS sum_degraded_delta,
-        COALESCE(MAX(degraded_count), 0) AS max_degraded_count,
-        COALESCE(SUM(mismatch_count), 0) AS sum_mismatch_count,
-        COALESCE(SUM(isolated_failure_count), 0) AS sum_isolated_failures
-      FROM dedup
-      WHERE rn = 1
-      GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
-      ORDER BY event_date DESC, anomaly_events DESC
+        anomaly_events,
+        affected_users,
+        max_active_leases,
+        sum_stale_drops,
+        sum_degraded_delta,
+        max_degraded_count,
+        sum_mismatch_count,
+        sum_isolated_failures,
+        SUM(anomaly_events) OVER () AS total_anomaly_events,
+        SUM(CASE WHEN anomaly_type IN (
+          'degraded_or_quarantined', 'soundstage_tts_quarantined', 'exclusive_degraded',
+          'captured_dispatch_failed', 'shadow_mismatch', 'remote_rollback'
+        ) THEN anomaly_events ELSE 0 END) OVER () AS total_p0_events,
+        SUM(CASE WHEN anomaly_type NOT IN (
+          'degraded_or_quarantined', 'soundstage_tts_quarantined', 'exclusive_degraded',
+          'captured_dispatch_failed', 'shadow_mismatch', 'remote_rollback'
+        ) THEN anomaly_events ELSE 0 END) OVER () AS total_p1_events,
+        COUNT(*) OVER () AS total_groups
+      FROM grouped
+      ORDER BY
+        CASE WHEN anomaly_type IN (
+          'degraded_or_quarantined', 'soundstage_tts_quarantined', 'exclusive_degraded',
+          'captured_dispatch_failed', 'shadow_mismatch', 'remote_rollback'
+        ) THEN 0 ELSE 1 END ASC,
+        event_date DESC,
+        anomaly_events DESC
       LIMIT 500
   # 1B. 异常护栏最近 100 条明细（chat_model_plugin_anomaly，严禁采样）
   model_rollout_anomaly_recent:
@@ -3925,29 +3962,80 @@ datasets:
           AND v.event_name = 'chat_stream_result'
           AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
           AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+      ),
+      grouped AS (
+        SELECT
+          app_version,
+          chat_service,
+          model_plugin_id,
+          model_route_kind,
+          COUNT(*) AS streams,
+          COUNT(DISTINCT user_key) AS users,
+          ROUND(SUM(CASE WHEN result = 'completed' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS completed_rate,
+          ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND interrupt_reason = 'timeout' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS timeout_ratio,
+          ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND interrupt_reason = 'network' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS network_ratio,
+          ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND interrupt_reason = 'server' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS server_ratio,
+          ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND (interrupt_reason IS NULL OR interrupt_reason = '' OR interrupt_reason NOT IN ('timeout', 'network', 'server')) THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS other_failed_ratio,
+          ROUND(percentile_approx(CASE WHEN result = 'completed' AND first_content_ms >= 0 THEN first_content_ms END, 0.50), 0) AS p50_first_content_ms,
+          ROUND(percentile_approx(CASE WHEN result = 'completed' AND first_content_ms >= 0 THEN first_content_ms END, 0.90), 0) AS p90_first_content_ms,
+          ROUND(percentile_approx(CASE WHEN result = 'completed' AND total_ms >= 0 THEN total_ms END, 0.50), 0) AS p50_total_ms,
+          ROUND(percentile_approx(CASE WHEN result = 'completed' AND total_ms >= 0 THEN total_ms END, 0.90), 0) AS p90_total_ms,
+          ROUND(SUM(CASE WHEN exit_during_stream IS NOT NULL AND exit_during_stream <> '' AND exit_during_stream <> 'none' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS exit_during_stream_ratio
+        FROM base
+        GROUP BY 1, 2, 3, 4
+      ),
+      legacy_pool AS (
+        SELECT
+          app_version,
+          chat_service,
+          COUNT(*) AS legacy_pool_streams,
+          ROUND(SUM(CASE WHEN result = 'completed' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS legacy_pool_completed_rate,
+          ROUND(percentile_approx(CASE WHEN result = 'completed' AND first_content_ms >= 0 THEN first_content_ms END, 0.50), 0) AS legacy_pool_p50_first_content_ms,
+          ROUND(percentile_approx(CASE WHEN result = 'completed' AND first_content_ms >= 0 THEN first_content_ms END, 0.90), 0) AS legacy_pool_p90_first_content_ms,
+          ROUND(percentile_approx(CASE WHEN result = 'completed' AND total_ms >= 0 THEN total_ms END, 0.50), 0) AS legacy_pool_p50_total_ms,
+          ROUND(percentile_approx(CASE WHEN result = 'completed' AND total_ms >= 0 THEN total_ms END, 0.90), 0) AS legacy_pool_p90_total_ms
+        FROM base
+        WHERE model_route_kind = 'legacy'
+        GROUP BY 1, 2
       )
       SELECT
-        app_version,
-        chat_service,
-        model_plugin_id,
-        model_route_kind,
-        COUNT(*) AS streams,
-        COUNT(DISTINCT user_key) AS users,
-        ROUND(SUM(CASE WHEN result = 'completed' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS completed_rate,
-        ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND interrupt_reason = 'timeout' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS timeout_ratio,
-        ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND interrupt_reason = 'network' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS network_ratio,
-        ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND interrupt_reason = 'server' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS server_ratio,
-        ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND (interrupt_reason IS NULL OR interrupt_reason = '' OR interrupt_reason NOT IN ('timeout', 'network', 'server')) THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS other_failed_ratio,
-        ROUND(percentile_approx(CASE WHEN result = 'completed' AND first_content_ms >= 0 THEN first_content_ms END, 0.50), 0) AS p50_first_content_ms,
-        ROUND(percentile_approx(CASE WHEN result = 'completed' AND first_content_ms >= 0 THEN first_content_ms END, 0.90), 0) AS p90_first_content_ms,
-        ROUND(percentile_approx(CASE WHEN result = 'completed' AND total_ms >= 0 THEN total_ms END, 0.50), 0) AS p50_total_ms,
-        ROUND(percentile_approx(CASE WHEN result = 'completed' AND total_ms >= 0 THEN total_ms END, 0.90), 0) AS p90_total_ms,
-        ROUND(SUM(CASE WHEN exit_during_stream IS NOT NULL AND exit_during_stream <> '' AND exit_during_stream <> 'none' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS exit_during_stream_ratio
-      FROM base
-      GROUP BY 1, 2, 3, 4
+        g.app_version,
+        g.chat_service,
+        g.model_plugin_id,
+        g.model_route_kind,
+        g.streams,
+        g.users,
+        g.completed_rate,
+        g.timeout_ratio,
+        g.network_ratio,
+        g.server_ratio,
+        g.other_failed_ratio,
+        g.p50_first_content_ms,
+        g.p90_first_content_ms,
+        g.p50_total_ms,
+        g.p90_total_ms,
+        g.exit_during_stream_ratio,
+        lp.legacy_pool_streams,
+        lp.legacy_pool_completed_rate,
+        lp.legacy_pool_p50_first_content_ms,
+        lp.legacy_pool_p90_first_content_ms,
+        lp.legacy_pool_p50_total_ms,
+        lp.legacy_pool_p90_total_ms,
+        SUM(g.streams) OVER () AS total_all_streams,
+        SUM(CASE WHEN g.model_route_kind <> '(pre-2113)' THEN g.streams ELSE 0 END) OVER () AS total_post2113_streams,
+        SUM(CASE WHEN g.model_route_kind = 'degraded' THEN g.streams ELSE 0 END) OVER () AS total_degraded_streams,
+        COUNT(*) OVER () AS total_groups
+      FROM grouped g
+      LEFT JOIN legacy_pool lp
+        ON lp.app_version = g.app_version
+       AND lp.chat_service = g.chat_service
       ORDER BY
-        CASE WHEN model_route_kind <> '(pre-2113)' THEN 0 ELSE 1 END ASC,
-        streams DESC
+        CASE
+          WHEN g.model_route_kind = 'degraded' THEN 0
+          WHEN g.model_route_kind <> '(pre-2113)' THEN 1
+          ELSE 2
+        END ASC,
+        g.streams DESC
       LIMIT 500
   # 3. 首包 / 首字耗时切流对比（chat_stream_first_render，全量无采样）
   model_rollout_first_render:
@@ -3971,24 +4059,68 @@ datasets:
           AND v.event_name = 'chat_stream_first_render'
           AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
           AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+      ),
+      grouped AS (
+        SELECT
+          app_version,
+          chat_service,
+          model_plugin_id,
+          model_route_kind,
+          COUNT(*) AS renders,
+          COUNT(DISTINCT user_key) AS users,
+          ROUND(SUM(CASE WHEN is_streaming IN ('true', '1') THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS streaming_ratio,
+          ROUND(percentile_approx(CASE WHEN first_chunk_ms >= 0 THEN first_chunk_ms END, 0.50), 0) AS p50_first_chunk_ms,
+          ROUND(percentile_approx(CASE WHEN first_chunk_ms >= 0 THEN first_chunk_ms END, 0.90), 0) AS p90_first_chunk_ms,
+          ROUND(percentile_approx(CASE WHEN first_content_ms >= 0 THEN first_content_ms END, 0.50), 0) AS p50_first_content_ms,
+          ROUND(percentile_approx(CASE WHEN first_content_ms >= 0 THEN first_content_ms END, 0.90), 0) AS p90_first_content_ms
+        FROM base
+        GROUP BY 1, 2, 3, 4
+      ),
+      legacy_pool AS (
+        SELECT
+          app_version,
+          chat_service,
+          COUNT(*) AS legacy_pool_renders,
+          ROUND(percentile_approx(CASE WHEN first_chunk_ms >= 0 THEN first_chunk_ms END, 0.50), 0) AS legacy_pool_p50_first_chunk_ms,
+          ROUND(percentile_approx(CASE WHEN first_chunk_ms >= 0 THEN first_chunk_ms END, 0.90), 0) AS legacy_pool_p90_first_chunk_ms,
+          ROUND(percentile_approx(CASE WHEN first_content_ms >= 0 THEN first_content_ms END, 0.50), 0) AS legacy_pool_p50_first_content_ms,
+          ROUND(percentile_approx(CASE WHEN first_content_ms >= 0 THEN first_content_ms END, 0.90), 0) AS legacy_pool_p90_first_content_ms
+        FROM base
+        WHERE model_route_kind = 'legacy'
+        GROUP BY 1, 2
       )
       SELECT
-        app_version,
-        chat_service,
-        model_plugin_id,
-        model_route_kind,
-        COUNT(*) AS renders,
-        COUNT(DISTINCT user_key) AS users,
-        ROUND(SUM(CASE WHEN is_streaming IN ('true', '1') THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS streaming_ratio,
-        ROUND(percentile_approx(CASE WHEN first_chunk_ms >= 0 THEN first_chunk_ms END, 0.50), 0) AS p50_first_chunk_ms,
-        ROUND(percentile_approx(CASE WHEN first_chunk_ms >= 0 THEN first_chunk_ms END, 0.90), 0) AS p90_first_chunk_ms,
-        ROUND(percentile_approx(CASE WHEN first_content_ms >= 0 THEN first_content_ms END, 0.50), 0) AS p50_first_content_ms,
-        ROUND(percentile_approx(CASE WHEN first_content_ms >= 0 THEN first_content_ms END, 0.90), 0) AS p90_first_content_ms
-      FROM base
-      GROUP BY 1, 2, 3, 4
+        g.app_version,
+        g.chat_service,
+        g.model_plugin_id,
+        g.model_route_kind,
+        g.renders,
+        g.users,
+        g.streaming_ratio,
+        g.p50_first_chunk_ms,
+        g.p90_first_chunk_ms,
+        g.p50_first_content_ms,
+        g.p90_first_content_ms,
+        lp.legacy_pool_renders,
+        lp.legacy_pool_p50_first_chunk_ms,
+        lp.legacy_pool_p90_first_chunk_ms,
+        lp.legacy_pool_p50_first_content_ms,
+        lp.legacy_pool_p90_first_content_ms,
+        SUM(g.renders) OVER () AS total_all_renders,
+        SUM(CASE WHEN g.model_route_kind <> '(pre-2113)' THEN g.renders ELSE 0 END) OVER () AS total_post2113_renders,
+        SUM(CASE WHEN g.model_route_kind = 'degraded' THEN g.renders ELSE 0 END) OVER () AS total_degraded_renders,
+        COUNT(*) OVER () AS total_groups
+      FROM grouped g
+      LEFT JOIN legacy_pool lp
+        ON lp.app_version = g.app_version
+       AND lp.chat_service = g.chat_service
       ORDER BY
-        CASE WHEN model_route_kind <> '(pre-2113)' THEN 0 ELSE 1 END ASC,
-        renders DESC
+        CASE
+          WHEN g.model_route_kind = 'degraded' THEN 0
+          WHEN g.model_route_kind <> '(pre-2113)' THEN 1
+          ELSE 2
+        END ASC,
+        g.renders DESC
       LIMIT 500
   # 4. 断流与发送错误切流对比（chat_error 关联 chat_stream_result 算错误率）
   model_rollout_chat_error:
@@ -4046,7 +4178,11 @@ datasets:
         COALESCE(s.stream_count, 0) AS stream_count,
         ROUND(e.error_count / NULLIF(s.stream_count, 0), 6) AS error_rate_vs_streams,
         e.ws_disconnected_cnt,
-        e.vpn_cnt
+        e.vpn_cnt,
+        SUM(e.error_count) OVER () AS total_all_errors,
+        SUM(CASE WHEN e.model_route_kind <> '(pre-2113)' THEN e.error_count ELSE 0 END) OVER () AS total_post2113_errors,
+        SUM(CASE WHEN e.model_route_kind = 'degraded' THEN e.error_count ELSE 0 END) OVER () AS total_degraded_errors,
+        COUNT(*) OVER () AS total_groups
       FROM err e
       LEFT JOIN streams s
         ON s.app_version = e.app_version
@@ -4054,7 +4190,11 @@ datasets:
        AND s.model_plugin_id = e.model_plugin_id
        AND s.model_route_kind = e.model_route_kind
       ORDER BY
-        CASE WHEN e.model_route_kind <> '(pre-2113)' THEN 0 ELSE 1 END ASC,
+        CASE
+          WHEN e.model_route_kind = 'degraded' THEN 0
+          WHEN e.model_route_kind <> '(pre-2113)' THEN 1
+          ELSE 2
+        END ASC,
         e.error_count DESC
       LIMIT 500
   # 5A. Aoi / Sumi 生图结果监控（chat_image_generate_result：兼容 result/status 与 Aoi is_comic_img）
@@ -4104,7 +4244,9 @@ datasets:
         users,
         ROUND(event_count / NULLIF(SUM(event_count) OVER (PARTITION BY app_version, model_name), 0), 6) AS status_ratio,
         p50_duration_ms,
-        p90_duration_ms
+        p90_duration_ms,
+        SUM(event_count) OVER () AS total_all_events,
+        COUNT(*) OVER () AS total_groups
       FROM agg
       ORDER BY app_version DESC, model_name ASC, event_count DESC
       LIMIT 300
@@ -4148,7 +4290,9 @@ datasets:
         users,
         ROUND(event_count / NULLIF(SUM(event_count) OVER (PARTITION BY app_version), 0), 6) AS status_ratio,
         p50_duration_ms,
-        p90_duration_ms
+        p90_duration_ms,
+        SUM(event_count) OVER () AS total_all_events,
+        COUNT(*) OVER () AS total_groups
       FROM agg
       ORDER BY app_version DESC, event_count DESC
       LIMIT 200
@@ -4178,7 +4322,9 @@ datasets:
         error_type,
         event_count,
         users,
-        ROUND(event_count / NULLIF(SUM(event_count) OVER (PARTITION BY app_version), 0), 6) AS share_within_version
+        ROUND(event_count / NULLIF(SUM(event_count) OVER (PARTITION BY app_version), 0), 6) AS share_within_version,
+        SUM(event_count) OVER () AS total_all_events,
+        COUNT(*) OVER () AS total_groups
       FROM agg
       ORDER BY app_version DESC, event_count DESC
       LIMIT 200
