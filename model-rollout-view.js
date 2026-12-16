@@ -366,7 +366,7 @@
         <article class="hero-card hero-mem">
           <span class="hero-label">PR #2113 覆盖 & 生图样本</span>
           <span class="hero-value">${post2113Coverage != null ? fmtPct(post2113Coverage, 1) : "—"}</span>
-          <span class="hero-meta">流终态 ${fmtInt(stream.totals.post2113Streams)} / ${fmtInt(stream.totals.totalStreams)} · 生图结果 ${fmtInt(image.totals.totalResultEvents)} · Sumi 展示 ${fmtInt(image.totals.sumiDisplayEvents)}</span>
+          <span class="hero-meta">流终态 ${fmtInt(stream.totals.post2113Streams)} / ${fmtInt(stream.totals.totalStreams)} · 生图结果 ${image.totals.totalResultEvents == null ? `≥${fmtInt(image.totals.visibleResultEvents)} (截断)` : fmtInt(image.totals.totalResultEvents)} · Sumi 展示 ${image.totals.sumiDisplayEvents == null ? `≥${fmtInt(image.totals.visibleDisplayEvents)} (截断)` : fmtInt(image.totals.sumiDisplayEvents)}</span>
         </article>
       </div>
 
@@ -421,9 +421,11 @@
                   <td>${fmtInt(r.max_degraded_count)}</td>
                   <td>${fmtInt(r.sum_mismatch_count)}</td>
                   <td>${fmtInt(r.sum_isolated_failures)}</td>
-                </tr>`).join("") : (anomalies.status === "incomplete"
-                  ? `<tr><td colspan="18" class="placeholder">⚠️ 原始异常汇总已超 500 组上限，当前筛选在前 500 组中无命中，请缩短日期范围确认无遗漏异常</td></tr>`
-                  : `<tr><td colspan="18" class="mr-empty-ok">✅ 当前区间无异常护栏事件（健康基线 = 0）</td></tr>`)}
+                </tr>`).join("") : (anomalies.totalEvents > 0
+                  ? `<tr><td colspan="18" class="placeholder">⚠️ 汇总表未返回匹配行，但最近 100 条明细已命中 ${fmtInt(anomalies.totalEvents)} 条异常（请查看下方明细表）</td></tr>`
+                  : anomalies.status === "incomplete"
+                    ? `<tr><td colspan="18" class="placeholder">⚠️ 原始异常汇总已超 500 组上限（共 ${fmtInt(anomalies.sourceTotalGroups)} 组），当前筛选在前 500 组中无命中，请缩短日期范围确认无遗漏异常</td></tr>`
+                    : `<tr><td colspan="18" class="mr-empty-ok">✅ 当前区间无异常护栏事件（健康基线 = 0）</td></tr>`)}
             </tbody>
           </table>
         </div>
@@ -696,7 +698,7 @@
           <div class="panel-title">
             <h2>生图结果主表（<code>chat_image_generate_result</code> · ${fmtInt(image.resultRows.length)}${image.totals.resultTruncated ? ` / ${fmtInt(image.totals.resultTotalGroups)}` : ""} 行）</h2>
           </div>
-          <span class="panel-sub">窗口函数按 <code>app_version × model_name</code> 计算 <code>status_ratio</code> · 合计 ${fmtInt(image.totals.totalResultEvents)} 条 · Aoi 样本 ${image.totals.aoiEvents == null ? "—（明细已截断）" : `${fmtInt(image.totals.aoiEvents)} 条`}${image.totals.sumiClientResultSuppressed === true ? " · 主表无 Sumi 行（客户端有意抑制，见下方 Sumi 辅表）" : (image.totals.sumiClientResultSuppressed == null ? " · 明细已截断，主表 Sumi 覆盖不完整" : "")}</span>
+          <span class="panel-sub">窗口函数按 <code>app_version × model_name</code> 计算 <code>status_ratio</code> · ${image.totals.totalResultEvents == null ? `可见 ≥ ${fmtInt(image.totals.visibleResultEvents)} 条（原始表已截断，版本筛选计数不完备）` : `合计 ${fmtInt(image.totals.totalResultEvents)} 条`} · Aoi 样本 ${image.totals.aoiEvents == null ? "—（明细已截断）" : `${fmtInt(image.totals.aoiEvents)} 条`}${image.totals.sumiClientResultSuppressed === true ? " · 主表无 Sumi 行（客户端有意抑制，见下方 Sumi 辅表）" : (image.totals.sumiClientResultSuppressed == null ? " · 明细已截断，主表 Sumi 覆盖不完整" : "")}</span>
         </div>
         <div class="table-scroll">
           <table class="grid-table mr-table">
@@ -717,7 +719,7 @@
                   <td><b>${fmtPct(r.status_ratio, 2)}</b></td>
                   <td>${r.isAoi && r.p50_duration_ms == null ? '<span class="muted">— (无上报)</span>' : fmtMs(r.p50_duration_ms)}</td>
                   <td>${r.isAoi && r.p90_duration_ms == null ? '<span class="muted">— (无上报)</span>' : fmtMs(r.p90_duration_ms)}</td>
-                </tr>`).join("") : `<tr><td colspan="8" class="placeholder">当前筛选区间暂无 chat_image_generate_result 数据</td></tr>`}
+                </tr>`).join("") : `<tr><td colspan="8" class="placeholder">${image.totals.resultFilteredTruncated ? "⚠️ 原始数据已超过 300 行展示上限，当前版本在截断结果中未命中（不代表真实为 0）" : "当前筛选区间暂无 chat_image_generate_result 数据"}</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -729,7 +731,7 @@
             <div class="panel-title">
               <h2>Sumi 辅表 1：展示结果（<code>chat_image_display_result</code>）</h2>
             </div>
-            <span class="panel-sub"><code>model_name = 'Sumi'</code> · 合计 ${fmtInt(image.totals.sumiDisplayEvents)} 次${image.totals.displayTruncated ? `（明细展示前 ${fmtInt(image.sumiDisplayRows.length)} / ${fmtInt(image.totals.displayTotalGroups)} 行）` : ""}${image.totals.sumiDisplaySuccessRate != null ? ` · 展示成功率 ${fmtPct(image.totals.sumiDisplaySuccessRate, 2)}` : (image.totals.displayTruncated ? " · 展示成功率 —（明细已截断）" : "")}</span>
+            <span class="panel-sub"><code>model_name = 'Sumi'</code> · ${image.totals.sumiDisplayEvents == null ? `可见 ≥ ${fmtInt(image.totals.visibleDisplayEvents)} 次（原始表已截断，版本筛选计数不完备）` : `合计 ${fmtInt(image.totals.sumiDisplayEvents)} 次`}${image.totals.displayTruncated ? `（明细展示前 ${fmtInt(image.sumiDisplayRows.length)} / ${fmtInt(image.totals.displayTotalGroups)} 行）` : ""}${image.totals.sumiDisplaySuccessRate != null ? ` · 展示成功率 ${fmtPct(image.totals.sumiDisplaySuccessRate, 2)}` : (image.totals.displayTruncated ? " · 展示成功率 —（明细已截断）" : "")}</span>
           </div>
           <div class="table-scroll">
             <table class="grid-table mr-table">
@@ -746,7 +748,7 @@
                     <td>${fmtPct(r.status_ratio, 2)}</td>
                     <td>${fmtMs(r.p50_duration_ms)}</td>
                     <td>${fmtMs(r.p90_duration_ms)}</td>
-                  </tr>`).join("") : `<tr><td colspan="7" class="placeholder">暂无 Sumi chat_image_display_result 数据</td></tr>`}
+                  </tr>`).join("") : `<tr><td colspan="7" class="placeholder">${image.totals.displayFilteredTruncated ? "⚠️ 原始数据已超过 200 行展示上限，当前版本在截断结果中未命中（不代表真实为 0）" : "暂无 Sumi chat_image_display_result 数据"}</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -757,7 +759,7 @@
             <div class="panel-title">
               <h2>Sumi 辅表 2：生图失败归因（<code>chat_image_generate_failed</code>）</h2>
             </div>
-            <span class="panel-sub"><code>model_name = 'Sumi'</code> · 经 <code>ImageGenerationFailureCategory</code> 归一的 <code>error_type</code> · 合计 ${fmtInt(image.totals.sumiFailedEvents)} 次${image.totals.failedTruncated ? `（明细展示前 ${fmtInt(image.sumiFailedRows.length)} / ${fmtInt(image.totals.failedTotalGroups)} 行）` : ""}</span>
+            <span class="panel-sub"><code>model_name = 'Sumi'</code> · 经 <code>ImageGenerationFailureCategory</code> 归一的 <code>error_type</code> · ${image.totals.sumiFailedEvents == null ? `可见 ≥ ${fmtInt(image.totals.visibleFailedEvents)} 次（原始表已截断，版本筛选计数不完备）` : `合计 ${fmtInt(image.totals.sumiFailedEvents)} 次`}${image.totals.failedTruncated ? `（明细展示前 ${fmtInt(image.sumiFailedRows.length)} / ${fmtInt(image.totals.failedTotalGroups)} 行）` : ""}</span>
           </div>
           <div class="table-scroll">
             <table class="grid-table mr-table">
@@ -772,7 +774,7 @@
                     <td><b>${fmtInt(r.event_count)}</b></td>
                     <td>${fmtInt(r.users)}</td>
                     <td>${fmtPct(r.share_within_version, 2)}</td>
-                  </tr>`).join("") : `<tr><td colspan="5" class="placeholder">暂无 Sumi chat_image_generate_failed 数据</td></tr>`}
+                  </tr>`).join("") : `<tr><td colspan="5" class="placeholder">${image.totals.failedFilteredTruncated ? "⚠️ 原始数据已超过 200 行展示上限，当前版本在截断结果中未命中（不代表真实为 0）" : "暂无 Sumi chat_image_generate_failed 数据"}</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -813,11 +815,14 @@
     const rawImageResult = api.normalizeRows(raw.imageResult);
     const rawSumiDisplay = api.normalizeRows(raw.sumiDisplay);
     const rawSumiFailed = api.normalizeRows(raw.sumiFailed);
-    const isSourceTruncated = (rows) => {
-      if (!rows.length) return false;
+    const sourceGroupInfo = (rows) => {
+      if (!rows.length) return { truncated: false, totalGroups: undefined };
       const g = Number(rows[0].total_groups);
-      return Number.isFinite(g) && g > rows.length;
+      return Number.isFinite(g) ? { truncated: g > rows.length, totalGroups: g } : { truncated: false, totalGroups: undefined };
     };
+    const resultInfo = sourceGroupInfo(rawImageResult);
+    const displayInfo = sourceGroupInfo(rawSumiDisplay);
+    const failedInfo = sourceGroupInfo(rawSumiFailed);
 
     const filteredRaw = api.filterDatasets(raw, filters);
     const anomalies = api.evaluateAnomalies(filteredRaw.anomalySummary, filteredRaw.anomalyRecent, {
@@ -832,9 +837,12 @@
       filteredRaw.sumiFailed,
       {
         usePopulationTotals: !hasVersionFilter,
-        resultSourceTruncated: isSourceTruncated(rawImageResult),
-        displaySourceTruncated: isSourceTruncated(rawSumiDisplay),
-        failedSourceTruncated: isSourceTruncated(rawSumiFailed),
+        resultSourceTruncated: resultInfo.truncated,
+        resultSourceTotalGroups: resultInfo.totalGroups,
+        displaySourceTruncated: displayInfo.truncated,
+        displaySourceTotalGroups: displayInfo.totalGroups,
+        failedSourceTruncated: failedInfo.truncated,
+        failedSourceTotalGroups: failedInfo.totalGroups,
       },
     );
 

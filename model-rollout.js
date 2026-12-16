@@ -254,9 +254,10 @@
     const totalEvents = Math.max(summedTotal, sqlTotalEvents ?? 0, recentRows.length, p0Events + p1Events);
     const sourceTotalGroups = num(opts.sourceTotalGroups);
     const sourceP0Events = num(opts.sourceP0Events);
-    const totalGroups = Math.max(summaryRows.length, sqlTotalGroups ?? 0);
+    const sourceTruncated = Boolean(opts.sourceTruncated);
+    const totalGroups = Math.max(summaryRows.length, sqlTotalGroups ?? 0, sourceTotalGroups ?? 0);
     const summaryTruncated = Boolean(
-      opts.sourceTruncated
+      sourceTruncated
       || (usePopulationTotals && sqlTotalGroups != null && sqlTotalGroups > summaryRows.length),
     );
 
@@ -286,6 +287,7 @@
       totalGroups,
       sourceTotalGroups: sourceTotalGroups ?? totalGroups,
       sourceP0Events: sourceP0Events ?? p0Events,
+      sourceTruncated,
       summaryTruncated,
       byType,
       byPlugin,
@@ -1063,8 +1065,15 @@
       || (usePopulationTotals && sqlFailedGroups != null && sqlFailedGroups > sumiFailedRows.length),
     );
 
+    const resultFilteredTruncated = !usePopulationTotals && resultTruncated;
+    const displayFilteredTruncated = !usePopulationTotals && displayTruncated;
+    const failedFilteredTruncated = !usePopulationTotals && failedTruncated;
+
     const visibleResultEvents = resultRows.reduce((s, r) => s + r.event_count, 0);
-    const totalResultEvents = Math.max(visibleResultEvents, sqlResultTotal ?? 0);
+    // When filtered against a truncated result set, visible sums are only a lower bound — never a definitive total.
+    const totalResultEvents = resultFilteredTruncated
+      ? null
+      : Math.max(visibleResultEvents, sqlResultTotal ?? 0);
     const visibleAoiEvents = resultRows.filter((r) => r.isAoi).reduce((s, r) => s + r.event_count, 0);
     const visibleSumiResultEvents = resultRows
       .filter((r) => r.model_name.toLowerCase() === "sumi")
@@ -1081,38 +1090,48 @@
         : visibleSumiResultEvents;
 
     const visibleDisplayEvents = sumiDisplayRows.reduce((s, r) => s + r.event_count, 0);
-    const sumiDisplayEvents = Math.max(visibleDisplayEvents, sqlDisplayTotal ?? 0);
+    const sumiDisplayEvents = displayFilteredTruncated
+      ? null
+      : Math.max(visibleDisplayEvents, sqlDisplayTotal ?? 0);
     const visibleDisplaySuccessEvents = sumiDisplayRows
       .filter((r) => r.is_success === "true")
       .reduce((s, r) => s + r.event_count, 0);
     let sumiDisplaySuccessRate = null;
-    if (usePopulationTotals && sqlDisplaySuccess != null && sumiDisplayEvents > 0) {
+    if (usePopulationTotals && sqlDisplaySuccess != null && sumiDisplayEvents != null && sumiDisplayEvents > 0) {
       sumiDisplaySuccessRate = sqlDisplaySuccess / sumiDisplayEvents;
     } else if (!displayTruncated && visibleDisplayEvents > 0) {
       sumiDisplaySuccessRate = visibleDisplaySuccessEvents / visibleDisplayEvents;
     }
 
     const visibleFailedEvents = sumiFailedRows.reduce((s, r) => s + r.event_count, 0);
-    const sumiFailedEvents = Math.max(visibleFailedEvents, sqlFailedTotal ?? 0);
+    const sumiFailedEvents = failedFilteredTruncated
+      ? null
+      : Math.max(visibleFailedEvents, sqlFailedTotal ?? 0);
 
     return {
       resultRows,
       sumiDisplayRows,
       sumiFailedRows,
       totals: {
+        visibleResultEvents,
         totalResultEvents,
         aoiEvents,
         sumiResultEvents,
+        visibleDisplayEvents,
         sumiDisplayEvents,
         sumiDisplaySuccessRate,
+        visibleFailedEvents,
         sumiFailedEvents,
         sumiClientResultSuppressed: sumiResultEvents == null ? null : sumiResultEvents === 0,
-        resultTotalGroups: Math.max(resultRows.length, sqlResultGroups ?? 0),
+        resultTotalGroups: Math.max(resultRows.length, sqlResultGroups ?? 0, num(opts.resultSourceTotalGroups) ?? 0),
         resultTruncated,
-        displayTotalGroups: Math.max(sumiDisplayRows.length, sqlDisplayGroups ?? 0),
+        resultFilteredTruncated,
+        displayTotalGroups: Math.max(sumiDisplayRows.length, sqlDisplayGroups ?? 0, num(opts.displaySourceTotalGroups) ?? 0),
         displayTruncated,
-        failedTotalGroups: Math.max(sumiFailedRows.length, sqlFailedGroups ?? 0),
+        displayFilteredTruncated,
+        failedTotalGroups: Math.max(sumiFailedRows.length, sqlFailedGroups ?? 0, num(opts.failedSourceTotalGroups) ?? 0),
         failedTruncated,
+        failedFilteredTruncated,
       },
     };
   }

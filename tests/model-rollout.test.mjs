@@ -332,13 +332,46 @@ test("B1: anomaly guardrail never downgrades recent or population P0 when summar
   });
   assert.equal(filteredTrunc.anomalies.status, "incomplete");
   assert.equal(filteredTrunc.anomalies.summaryTruncated, true);
+  assert.equal(filteredTrunc.anomalies.sourceTruncated, true);
+  assert.equal(filteredTrunc.anomalies.totalGroups, 505);
   const truncHtml = ModelRolloutView.renderDashboardHtml(
     filteredTrunc,
     { start: "2026-12-10", end: "2026-12-16", options: ModelRollout.collectFilterOptions(rawTruncated) },
     { filters: { appVersion: "", pluginId: "sumi", routeKind: "", hidePre2113: false }, recentPage: 0, recentQuery: "", recentSeverity: "" },
   );
   assert.ok(truncHtml.includes("覆盖不完整"));
+  assert.ok(truncHtml.includes("全量 505 组"));
+  assert.ok(!truncHtml.includes("全量 0"));
   assert.ok(!truncHtml.includes("异常护栏健康（0 条事件）"));
+
+  // Recent-only P0 with empty summary must never render the contradictory green healthy summary row
+  const rawRecentOnly = {
+    anomalySummary: [],
+    anomalyRecent: [
+      {
+        event_date: "2026-12-16", event_timestamp: 1765880000000, event_id: "p0-recent-1",
+        app_version: "2.40.0", plugin_id: "sumi", route_kind: "plugin",
+        anomaly_type: "remote_rollback", reason: "remote-config-disabled",
+      },
+    ],
+    streamResult: [],
+    firstRender: [],
+    chatError: [],
+    imageResult: [],
+    sumiDisplay: [],
+    sumiFailed: [],
+  };
+  const recentOnlyEval = ModelRolloutView.applyEvaluatedFilters(baseEval, rawRecentOnly, {
+    appVersion: "", pluginId: "", routeKind: "", hidePre2113: false,
+  });
+  const recentOnlyHtml = ModelRolloutView.renderDashboardHtml(
+    recentOnlyEval,
+    { start: "2026-12-10", end: "2026-12-16", options: ModelRollout.collectFilterOptions(rawRecentOnly) },
+    { filters: { appVersion: "", pluginId: "", routeKind: "", hidePre2113: false }, recentPage: 0, recentQuery: "", recentSeverity: "" },
+  );
+  assert.ok(recentOnlyHtml.includes("P0 异常护栏触发"));
+  assert.ok(!recentOnlyHtml.includes("mr-empty-ok"));
+  assert.ok(!recentOnlyHtml.includes("当前区间无异常护栏事件"));
 });
 
 test("I1: multi-legacy percentile comparisons never average group quantiles and use SQL pooled baselines when available", () => {
@@ -551,6 +584,55 @@ test("I3 & M1: population totals preserve true coverage under SQL limits and err
   assert.equal(imgTruncNoNumerators.totals.aoiEvents, null);
   assert.equal(imgTruncNoNumerators.totals.sumiClientResultSuppressed, null);
   assert.equal(imgTruncNoNumerators.totals.sumiDisplaySuccessRate, null);
+
+  // Version-filtered truncated image datasets must never present visible counts (incl. 0) as definitive totals
+  const rawImgTrunc = {
+    anomalySummary: [],
+    anomalyRecent: [],
+    streamResult: [],
+    firstRender: [],
+    chatError: [],
+    imageResult: [
+      {
+        app_version: "2.40.0", model_name: "Aoi (is_comic_img)", status: "success", event_count: 50, users: 20, status_ratio: 1,
+        total_all_events: 1000, total_aoi_events: 400, total_sumi_result_events: 0, total_groups: 350,
+      },
+    ],
+    sumiDisplay: [
+      {
+        app_version: "2.40.0", is_success: "true", event_count: 50, users: 25, status_ratio: 1,
+        total_all_events: 200, total_success_events: 180, total_groups: 250,
+      },
+    ],
+    sumiFailed: [
+      {
+        app_version: "2.40.0", error_type: "timeout", event_count: 10, users: 8, share_within_version: 1,
+        total_all_events: 80, total_groups: 220,
+      },
+    ],
+  };
+  const filteredImgTrunc = ModelRolloutView.applyEvaluatedFilters(
+    {
+      stream: ModelRollout.evaluateStreamCutover([]),
+      firstRender: ModelRollout.evaluateFirstRenderCutover([]),
+      chatError: ModelRollout.evaluateChatErrors([]),
+    },
+    rawImgTrunc,
+    { appVersion: "2.39.0", pluginId: "", routeKind: "", hidePre2113: false },
+  );
+  assert.equal(filteredImgTrunc.image.totals.totalResultEvents, null);
+  assert.equal(filteredImgTrunc.image.totals.sumiDisplayEvents, null);
+  assert.equal(filteredImgTrunc.image.totals.sumiFailedEvents, null);
+  assert.equal(filteredImgTrunc.image.totals.resultFilteredTruncated, true);
+  assert.equal(filteredImgTrunc.image.totals.resultTotalGroups, 350);
+  const imgTruncHtml = ModelRolloutView.renderDashboardHtml(
+    filteredImgTrunc,
+    { start: "2026-12-10", end: "2026-12-16", options: ModelRollout.collectFilterOptions(rawImgTrunc) },
+    { filters: { appVersion: "2.39.0", pluginId: "", routeKind: "", hidePre2113: false }, recentPage: 0, recentQuery: "", recentSeverity: "" },
+  );
+  assert.ok(imgTruncHtml.includes("版本筛选计数不完备"));
+  assert.ok(imgTruncHtml.includes("不代表真实为 0"));
+  assert.ok(imgTruncHtml.includes("0 / 350"));
 });
 
 test("I4: refreshing or changing quick range on model_rollout does not bypass prefetch or invalidate other tabs", async () => {
