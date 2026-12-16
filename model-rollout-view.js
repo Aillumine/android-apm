@@ -78,6 +78,12 @@
   }
 
   function renderAnomalyAlertBanner(anomalyState) {
+    if (anomalyState.status === "incomplete") {
+      return `<div class="mr-banner is-warn">
+        <strong>覆盖不完整 — 无法确认当前筛选异常护栏为 0</strong>
+        <span>原始异常汇总共 <b>${fmtInt(anomalyState.sourceTotalGroups)}</b> 组（已超过 500 组展示上限，其中全量含 P0 <b>${fmtInt(anomalyState.sourceP0Events)}</b> 条）；当前筛选在前 500 组及最近 100 条明细中未命中，但不能排除截断范围外存在异常。请缩短日期范围或清除筛选复核。</span>
+      </div>`;
+    }
     if (anomalyState.totalEvents === 0) {
       return `<div class="mr-banner is-ok">
         <strong>异常护栏健康（0 条事件）</strong>
@@ -272,7 +278,7 @@
 
     const anomalyHeroClass = anomalies.status === "p0"
       ? "hero-danger"
-      : anomalies.status === "p1"
+      : (anomalies.status === "p1" || anomalies.status === "incomplete")
         ? "hero-warn"
         : "hero-fps";
     const degradedHeroClass = stream.totals.degradedStreams > 0 ? "hero-danger" : "hero-fps";
@@ -344,8 +350,8 @@
       <div class="hero-grid">
         <article class="hero-card ${anomalyHeroClass}">
           <span class="hero-label">异常护栏事件（严禁采样）</span>
-          <span class="hero-value">${anomalies.totalEvents === 0 ? "0 · 健康" : fmtInt(anomalies.totalEvents)}</span>
-          <span class="hero-meta">基线 = 0 · P0: ${fmtInt(anomalies.p0Events)} · P1: ${fmtInt(anomalies.p1Events)} · 近 100 条涉 ${fmtInt(anomalies.recentDistinctDevices)} 设备</span>
+          <span class="hero-value">${anomalies.status === "incomplete" ? "未完备（截断）" : (anomalies.totalEvents === 0 ? "0 · 健康" : fmtInt(anomalies.totalEvents))}</span>
+          <span class="hero-meta">${anomalies.status === "incomplete" ? `原始汇总 ${fmtInt(anomalies.sourceTotalGroups)} 组已超 500 上限（全量 P0: ${fmtInt(anomalies.sourceP0Events)}），当前筛选不可断言为 0` : `基线 = 0 · P0: ${fmtInt(anomalies.p0Events)} · P1: ${fmtInt(anomalies.p1Events)} · 近 100 条涉 ${fmtInt(anomalies.recentDistinctDevices)} 设备`}</span>
         </article>
         <article class="hero-card ${degradedHeroClass}">
           <span class="hero-label">degraded 降级流量占比</span>
@@ -415,7 +421,9 @@
                   <td>${fmtInt(r.max_degraded_count)}</td>
                   <td>${fmtInt(r.sum_mismatch_count)}</td>
                   <td>${fmtInt(r.sum_isolated_failures)}</td>
-                </tr>`).join("") : `<tr><td colspan="18" class="mr-empty-ok">✅ 当前区间无异常护栏事件（健康基线 = 0）</td></tr>`}
+                </tr>`).join("") : (anomalies.status === "incomplete"
+                  ? `<tr><td colspan="18" class="placeholder">⚠️ 原始异常汇总已超 500 组上限，当前筛选在前 500 组中无命中，请缩短日期范围确认无遗漏异常</td></tr>`
+                  : `<tr><td colspan="18" class="mr-empty-ok">✅ 当前区间无异常护栏事件（健康基线 = 0）</td></tr>`)}
             </tbody>
           </table>
         </div>
@@ -688,7 +696,7 @@
           <div class="panel-title">
             <h2>生图结果主表（<code>chat_image_generate_result</code> · ${fmtInt(image.resultRows.length)}${image.totals.resultTruncated ? ` / ${fmtInt(image.totals.resultTotalGroups)}` : ""} 行）</h2>
           </div>
-          <span class="panel-sub">窗口函数按 <code>app_version × model_name</code> 计算 <code>status_ratio</code> · 合计 ${fmtInt(image.totals.totalResultEvents)} 条 · Aoi 样本 ${fmtInt(image.totals.aoiEvents)} 条${image.totals.sumiClientResultSuppressed ? " · 主表无 Sumi 行（客户端有意抑制，见下方 Sumi 辅表）" : ""}</span>
+          <span class="panel-sub">窗口函数按 <code>app_version × model_name</code> 计算 <code>status_ratio</code> · 合计 ${fmtInt(image.totals.totalResultEvents)} 条 · Aoi 样本 ${image.totals.aoiEvents == null ? "—（明细已截断）" : `${fmtInt(image.totals.aoiEvents)} 条`}${image.totals.sumiClientResultSuppressed === true ? " · 主表无 Sumi 行（客户端有意抑制，见下方 Sumi 辅表）" : (image.totals.sumiClientResultSuppressed == null ? " · 明细已截断，主表 Sumi 覆盖不完整" : "")}</span>
         </div>
         <div class="table-scroll">
           <table class="grid-table mr-table">
@@ -721,7 +729,7 @@
             <div class="panel-title">
               <h2>Sumi 辅表 1：展示结果（<code>chat_image_display_result</code>）</h2>
             </div>
-            <span class="panel-sub"><code>model_name = 'Sumi'</code> · 合计 ${fmtInt(image.totals.sumiDisplayEvents)} 次${image.totals.displayTruncated ? `（明细展示前 ${fmtInt(image.sumiDisplayRows.length)} / ${fmtInt(image.totals.displayTotalGroups)} 行）` : ""}${image.totals.sumiDisplaySuccessRate != null ? ` · 展示成功率 ${fmtPct(image.totals.sumiDisplaySuccessRate, 2)}` : ""}</span>
+            <span class="panel-sub"><code>model_name = 'Sumi'</code> · 合计 ${fmtInt(image.totals.sumiDisplayEvents)} 次${image.totals.displayTruncated ? `（明细展示前 ${fmtInt(image.sumiDisplayRows.length)} / ${fmtInt(image.totals.displayTotalGroups)} 行）` : ""}${image.totals.sumiDisplaySuccessRate != null ? ` · 展示成功率 ${fmtPct(image.totals.sumiDisplaySuccessRate, 2)}` : (image.totals.displayTruncated ? " · 展示成功率 —（明细已截断）" : "")}</span>
           </div>
           <div class="table-scroll">
             <table class="grid-table mr-table">
@@ -796,15 +804,38 @@
       return true;
     };
 
+    const rawAnomalySummary = api.normalizeRows(raw.anomalySummary);
+    const anomalySourceTotalGroups = rawAnomalySummary.length ? Number(rawAnomalySummary[0].total_groups) : null;
+    const anomalySourceP0 = rawAnomalySummary.length ? Number(rawAnomalySummary[0].total_p0_events) : null;
+    const anomalySourceTruncated = Number.isFinite(anomalySourceTotalGroups)
+      && anomalySourceTotalGroups > rawAnomalySummary.length;
+
+    const rawImageResult = api.normalizeRows(raw.imageResult);
+    const rawSumiDisplay = api.normalizeRows(raw.sumiDisplay);
+    const rawSumiFailed = api.normalizeRows(raw.sumiFailed);
+    const isSourceTruncated = (rows) => {
+      if (!rows.length) return false;
+      const g = Number(rows[0].total_groups);
+      return Number.isFinite(g) && g > rows.length;
+    };
+
     const filteredRaw = api.filterDatasets(raw, filters);
     const anomalies = api.evaluateAnomalies(filteredRaw.anomalySummary, filteredRaw.anomalyRecent, {
       usePopulationTotals: !hasDimFilters,
+      sourceTruncated: anomalySourceTruncated,
+      sourceTotalGroups: Number.isFinite(anomalySourceTotalGroups) ? anomalySourceTotalGroups : undefined,
+      sourceP0Events: Number.isFinite(anomalySourceP0) ? anomalySourceP0 : undefined,
     });
     const image = api.summarizeImageMonitoring(
       filteredRaw.imageResult,
       filteredRaw.sumiDisplay,
       filteredRaw.sumiFailed,
-      { usePopulationTotals: !hasVersionFilter },
+      {
+        usePopulationTotals: !hasVersionFilter,
+        resultSourceTruncated: isSourceTruncated(rawImageResult),
+        displaySourceTruncated: isSourceTruncated(rawSumiDisplay),
+        failedSourceTruncated: isSourceTruncated(rawSumiFailed),
+      },
     );
 
     // Preserve baseline deltas & degraded share computed on full cohorts before route/plugin slicing.

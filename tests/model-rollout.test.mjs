@@ -304,6 +304,41 @@ test("B1: anomaly guardrail never downgrades recent or population P0 when summar
   assert.equal(truncated.totalEvents, 512);
   assert.equal(truncated.summaryTruncated, true);
   assert.equal(truncated.totalGroups, 505);
+
+  // Filtered view against a truncated summary must NEVER report green healthy ("ok")
+  const rawTruncated = {
+    anomalySummary: [
+      {
+        event_date: "2026-12-16", app_version: "2.40.0", plugin_id: "aoi", route_kind: "exclusive",
+        anomaly_type: "exclusive_malformed", anomaly_events: 10, affected_users: 5,
+        total_anomaly_events: 512, total_p0_events: 2, total_p1_events: 510, total_groups: 505,
+      },
+    ],
+    anomalyRecent: [],
+    streamResult: [],
+    firstRender: [],
+    chatError: [],
+    imageResult: [],
+    sumiDisplay: [],
+    sumiFailed: [],
+  };
+  const baseEval = {
+    stream: ModelRollout.evaluateStreamCutover([]),
+    firstRender: ModelRollout.evaluateFirstRenderCutover([]),
+    chatError: ModelRollout.evaluateChatErrors([]),
+  };
+  const filteredTrunc = ModelRolloutView.applyEvaluatedFilters(baseEval, rawTruncated, {
+    appVersion: "", pluginId: "sumi", routeKind: "", hidePre2113: false,
+  });
+  assert.equal(filteredTrunc.anomalies.status, "incomplete");
+  assert.equal(filteredTrunc.anomalies.summaryTruncated, true);
+  const truncHtml = ModelRolloutView.renderDashboardHtml(
+    filteredTrunc,
+    { start: "2026-12-10", end: "2026-12-16", options: ModelRollout.collectFilterOptions(rawTruncated) },
+    { filters: { appVersion: "", pluginId: "sumi", routeKind: "", hidePre2113: false }, recentPage: 0, recentQuery: "", recentSeverity: "" },
+  );
+  assert.ok(truncHtml.includes("覆盖不完整"));
+  assert.ok(!truncHtml.includes("异常护栏健康（0 条事件）"));
 });
 
 test("I1: multi-legacy percentile comparisons never average group quantiles and use SQL pooled baselines when available", () => {
@@ -366,6 +401,42 @@ test("I1: multi-legacy percentile comparisons never average group quantiles and 
   const rPlugin = renderNoPool.rows.find((r) => r.model_route_kind === "plugin");
   assert.equal(rPlugin.latencyBaselineUnavailable, true);
   assert.equal(renderNoPool.comparisons.length, 0);
+
+  // Re-review I1 reproduction: when a single visible NON-MATCHING legacy cohort (1000ms) coexists with
+  // SQL pooled legacy baseline (1600ms), SQL pool MUST win after exact plugin match -> plugin 1500ms is healthy!
+  const poolBeatsNonmatchingSingle = ModelRollout.evaluateStreamCutover([
+    {
+      app_version: "2.40.0", chat_service: "Vanilla V3", model_plugin_id: "default-text-route",
+      model_route_kind: "plugin", streams: 300, users: 150, completed_rate: 0.99,
+      p50_first_content_ms: 700, p90_first_content_ms: 1500, p50_total_ms: 2500, p90_total_ms: 4000,
+      legacy_pool_streams: 2000, legacy_pool_completed_rate: 0.99,
+      legacy_pool_p50_first_content_ms: 750, legacy_pool_p90_first_content_ms: 1600,
+      legacy_pool_p50_total_ms: 2500, legacy_pool_p90_total_ms: 4200,
+    },
+    {
+      app_version: "2.40.0", chat_service: "Vanilla V3", model_plugin_id: "none",
+      model_route_kind: "legacy", streams: 500, users: 200, completed_rate: 0.99,
+      p50_first_content_ms: 600, p90_first_content_ms: 1000, p50_total_ms: 2000, p90_total_ms: 3500,
+    },
+  ]);
+  const pPoolWin = poolBeatsNonmatchingSingle.rows.find((r) => r.model_route_kind === "plugin");
+  assert.equal(pPoolWin.baseline.source, "sql_pool");
+  assert.equal(pPoolWin.severity, "ok");
+
+  const renderPoolWins = ModelRollout.evaluateFirstRenderCutover([
+    {
+      app_version: "2.40.0", chat_service: "Vanilla V3", model_plugin_id: "default-text-route",
+      model_route_kind: "plugin", renders: 300, p90_first_content_ms: 1500,
+      legacy_pool_renders: 2000, legacy_pool_p90_first_content_ms: 1600,
+    },
+    {
+      app_version: "2.40.0", chat_service: "Vanilla V3", model_plugin_id: "none",
+      model_route_kind: "legacy", renders: 500, p90_first_content_ms: 1000,
+    },
+  ]);
+  const rPoolWin = renderPoolWins.rows.find((r) => r.model_route_kind === "plugin");
+  assert.equal(rPoolWin.baseline.source, "sql_pool");
+  assert.equal(rPoolWin.severity, "ok");
 });
 
 test("I2: chat-error comparison matches exact statusCode and never mixes HTTP 500 with HTTP 503", () => {
@@ -438,6 +509,48 @@ test("I3 & M1: population totals preserve true coverage under SQL limits and err
     { filters: { appVersion: "", pluginId: "", routeKind: "", hidePre2113: false }, recentPage: 0, recentQuery: "", recentSeverity: "" },
   );
   assert.ok(!html.includes("当前区间尚未检测到 PR #2113"));
+
+  // Re-review I3: image population numerators from SQL match population denominators, and missing numerators
+  // under truncation suppress incomplete counts/rates instead of mixing truncated rows with population totals.
+  const imgPop = ModelRollout.summarizeImageMonitoring(
+    [
+      {
+        app_version: "2.40.0", model_name: "Aoi (is_comic_img)", status: "success", event_count: 50, users: 20, status_ratio: 1,
+        total_all_events: 1000, total_aoi_events: 400, total_sumi_result_events: 15, total_groups: 350,
+      },
+    ],
+    [
+      {
+        app_version: "2.40.0", is_success: "true", event_count: 50, users: 25, status_ratio: 1,
+        total_all_events: 200, total_success_events: 180, total_groups: 250,
+      },
+    ],
+    [],
+  );
+  assert.equal(imgPop.totals.totalResultEvents, 1000);
+  assert.equal(imgPop.totals.aoiEvents, 400);
+  assert.equal(imgPop.totals.sumiResultEvents, 15);
+  assert.equal(imgPop.totals.sumiClientResultSuppressed, false);
+  assert.equal(imgPop.totals.sumiDisplaySuccessRate, 0.9);
+
+  const imgTruncNoNumerators = ModelRollout.summarizeImageMonitoring(
+    [
+      {
+        app_version: "2.40.0", model_name: "Aoi (is_comic_img)", status: "success", event_count: 50, users: 20, status_ratio: 1,
+        total_all_events: 1000, total_groups: 350,
+      },
+    ],
+    [
+      {
+        app_version: "2.40.0", is_success: "true", event_count: 50, users: 25, status_ratio: 1,
+        total_all_events: 200, total_groups: 250,
+      },
+    ],
+    [],
+  );
+  assert.equal(imgTruncNoNumerators.totals.aoiEvents, null);
+  assert.equal(imgTruncNoNumerators.totals.sumiClientResultSuppressed, null);
+  assert.equal(imgTruncNoNumerators.totals.sumiDisplaySuccessRate, null);
 });
 
 test("I4: refreshing or changing quick range on model_rollout does not bypass prefetch or invalidate other tabs", async () => {

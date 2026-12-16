@@ -252,11 +252,23 @@
     const p0Events = Math.max(summedP0, sqlTotalP0 ?? 0, recentP0);
     const p1Events = Math.max(summedP1, sqlTotalP1 ?? 0, recentP1);
     const totalEvents = Math.max(summedTotal, sqlTotalEvents ?? 0, recentRows.length, p0Events + p1Events);
+    const sourceTotalGroups = num(opts.sourceTotalGroups);
+    const sourceP0Events = num(opts.sourceP0Events);
     const totalGroups = Math.max(summaryRows.length, sqlTotalGroups ?? 0);
-    const summaryTruncated = Boolean(usePopulationTotals && sqlTotalGroups != null && sqlTotalGroups > summaryRows.length);
+    const summaryTruncated = Boolean(
+      opts.sourceTruncated
+      || (usePopulationTotals && sqlTotalGroups != null && sqlTotalGroups > summaryRows.length),
+    );
 
     const recentDistinctDevices = new Set(recentRows.map((r) => r.device_key).filter(Boolean)).size;
-    const status = p0Events > 0 ? "p0" : p1Events > 0 ? "p1" : "ok";
+    // Never claim healthy ("ok") when zero filtered matches come from a truncated 500-group summary.
+    const status = p0Events > 0
+      ? "p0"
+      : p1Events > 0
+        ? "p1"
+        : summaryTruncated
+          ? "incomplete"
+          : "ok";
 
     const byType = [...byTypeMap.values()].sort((a, b) =>
       severityRank(a.severity) - severityRank(b.severity) || b.events - a.events,
@@ -272,6 +284,8 @@
       maxSingleDimUsers,
       recentDistinctDevices,
       totalGroups,
+      sourceTotalGroups: sourceTotalGroups ?? totalGroups,
+      sourceP0Events: sourceP0Events ?? p0Events,
       summaryTruncated,
       byType,
       byPlugin,
@@ -305,27 +319,15 @@
     return totalWeight > 0 ? weightedSum / totalWeight : null;
   }
 
-  // Percentiles cannot be recovered by averaging group quantiles. Use a single exact legacy cohort,
-  // or SQL's observation-level pooled legacy baseline; otherwise suppress percentile comparison.
+  // Percentiles cannot be recovered by averaging group quantiles. Prefer exact plugin-ID legacy
+  // match, then SQL's complete observation-level pooled legacy baseline (immune to LIMIT truncation),
+  // then a single visible legacy cohort when no SQL pool is supplied; otherwise suppress percentiles.
   function resolveStreamLegacyBaseline(row, legacyAll) {
     const exactLegacy = legacyAll.filter((l) => l.model_plugin_id === row.model_plugin_id);
     if (exactLegacy.length === 1) {
       const single = exactLegacy[0];
       return {
         source: "exact",
-        latencyAvailable: true,
-        streams: single.streams,
-        completed_rate: single.completed_rate,
-        p50_first_content_ms: single.p50_first_content_ms,
-        p90_first_content_ms: single.p90_first_content_ms,
-        p50_total_ms: single.p50_total_ms,
-        p90_total_ms: single.p90_total_ms,
-      };
-    }
-    if (legacyAll.length === 1) {
-      const single = legacyAll[0];
-      return {
-        source: "group_single",
         latencyAvailable: true,
         streams: single.streams,
         completed_rate: single.completed_rate,
@@ -345,6 +347,19 @@
         p90_first_content_ms: row.legacy_pool_p90_first_content_ms,
         p50_total_ms: row.legacy_pool_p50_total_ms,
         p90_total_ms: row.legacy_pool_p90_total_ms,
+      };
+    }
+    if (legacyAll.length === 1) {
+      const single = legacyAll[0];
+      return {
+        source: "group_single",
+        latencyAvailable: true,
+        streams: single.streams,
+        completed_rate: single.completed_rate,
+        p50_first_content_ms: single.p50_first_content_ms,
+        p90_first_content_ms: single.p90_first_content_ms,
+        p50_total_ms: single.p50_total_ms,
+        p90_total_ms: single.p90_total_ms,
       };
     }
     if (legacyAll.length > 1) {
@@ -376,6 +391,17 @@
         p90_first_content_ms: single.p90_first_content_ms,
       };
     }
+    if (row.legacy_pool_renders != null && row.legacy_pool_renders > 0) {
+      return {
+        source: "sql_pool",
+        latencyAvailable: true,
+        renders: row.legacy_pool_renders,
+        p50_first_chunk_ms: row.legacy_pool_p50_first_chunk_ms,
+        p90_first_chunk_ms: row.legacy_pool_p90_first_chunk_ms,
+        p50_first_content_ms: row.legacy_pool_p50_first_content_ms,
+        p90_first_content_ms: row.legacy_pool_p90_first_content_ms,
+      };
+    }
     if (legacyAll.length === 1) {
       const single = legacyAll[0];
       return {
@@ -386,17 +412,6 @@
         p90_first_chunk_ms: single.p90_first_chunk_ms,
         p50_first_content_ms: single.p50_first_content_ms,
         p90_first_content_ms: single.p90_first_content_ms,
-      };
-    }
-    if (row.legacy_pool_renders != null && row.legacy_pool_renders > 0) {
-      return {
-        source: "sql_pool",
-        latencyAvailable: true,
-        renders: row.legacy_pool_renders,
-        p50_first_chunk_ms: row.legacy_pool_p50_first_chunk_ms,
-        p90_first_chunk_ms: row.legacy_pool_p90_first_chunk_ms,
-        p50_first_content_ms: row.legacy_pool_p50_first_content_ms,
-        p90_first_content_ms: row.legacy_pool_p90_first_content_ms,
       };
     }
     if (legacyAll.length > 1) {
@@ -971,8 +986,11 @@
     const rawFailed = normalizeRows(sumiFailedInput);
 
     const sqlResultTotal = usePopulationTotals && rawResult.length ? num(rawResult[0].total_all_events) : null;
+    const sqlResultAoi = usePopulationTotals && rawResult.length ? num(rawResult[0].total_aoi_events) : null;
+    const sqlResultSumi = usePopulationTotals && rawResult.length ? num(rawResult[0].total_sumi_result_events) : null;
     const sqlResultGroups = usePopulationTotals && rawResult.length ? num(rawResult[0].total_groups) : null;
     const sqlDisplayTotal = usePopulationTotals && rawDisplay.length ? num(rawDisplay[0].total_all_events) : null;
+    const sqlDisplaySuccess = usePopulationTotals && rawDisplay.length ? num(rawDisplay[0].total_success_events) : null;
     const sqlDisplayGroups = usePopulationTotals && rawDisplay.length ? num(rawDisplay[0].total_groups) : null;
     const sqlFailedTotal = usePopulationTotals && rawFailed.length ? num(rawFailed[0].total_all_events) : null;
     const sqlFailedGroups = usePopulationTotals && rawFailed.length ? num(rawFailed[0].total_groups) : null;
@@ -1032,17 +1050,48 @@
       share_within_version: num(row.share_within_version),
     }));
 
+    const resultTruncated = Boolean(
+      opts.resultSourceTruncated
+      || (usePopulationTotals && sqlResultGroups != null && sqlResultGroups > resultRows.length),
+    );
+    const displayTruncated = Boolean(
+      opts.displaySourceTruncated
+      || (usePopulationTotals && sqlDisplayGroups != null && sqlDisplayGroups > sumiDisplayRows.length),
+    );
+    const failedTruncated = Boolean(
+      opts.failedSourceTruncated
+      || (usePopulationTotals && sqlFailedGroups != null && sqlFailedGroups > sumiFailedRows.length),
+    );
+
     const visibleResultEvents = resultRows.reduce((s, r) => s + r.event_count, 0);
     const totalResultEvents = Math.max(visibleResultEvents, sqlResultTotal ?? 0);
-    const aoiEvents = resultRows.filter((r) => r.isAoi).reduce((s, r) => s + r.event_count, 0);
-    const sumiResultEvents = resultRows
+    const visibleAoiEvents = resultRows.filter((r) => r.isAoi).reduce((s, r) => s + r.event_count, 0);
+    const visibleSumiResultEvents = resultRows
       .filter((r) => r.model_name.toLowerCase() === "sumi")
       .reduce((s, r) => s + r.event_count, 0);
+    const aoiEvents = usePopulationTotals && sqlResultAoi != null
+      ? sqlResultAoi
+      : resultTruncated
+        ? null
+        : visibleAoiEvents;
+    const sumiResultEvents = usePopulationTotals && sqlResultSumi != null
+      ? sqlResultSumi
+      : resultTruncated
+        ? null
+        : visibleSumiResultEvents;
+
     const visibleDisplayEvents = sumiDisplayRows.reduce((s, r) => s + r.event_count, 0);
     const sumiDisplayEvents = Math.max(visibleDisplayEvents, sqlDisplayTotal ?? 0);
-    const sumiDisplaySuccessEvents = sumiDisplayRows
+    const visibleDisplaySuccessEvents = sumiDisplayRows
       .filter((r) => r.is_success === "true")
       .reduce((s, r) => s + r.event_count, 0);
+    let sumiDisplaySuccessRate = null;
+    if (usePopulationTotals && sqlDisplaySuccess != null && sumiDisplayEvents > 0) {
+      sumiDisplaySuccessRate = sqlDisplaySuccess / sumiDisplayEvents;
+    } else if (!displayTruncated && visibleDisplayEvents > 0) {
+      sumiDisplaySuccessRate = visibleDisplaySuccessEvents / visibleDisplayEvents;
+    }
+
     const visibleFailedEvents = sumiFailedRows.reduce((s, r) => s + r.event_count, 0);
     const sumiFailedEvents = Math.max(visibleFailedEvents, sqlFailedTotal ?? 0);
 
@@ -1055,15 +1104,15 @@
         aoiEvents,
         sumiResultEvents,
         sumiDisplayEvents,
-        sumiDisplaySuccessRate: visibleDisplayEvents > 0 ? sumiDisplaySuccessEvents / visibleDisplayEvents : null,
+        sumiDisplaySuccessRate,
         sumiFailedEvents,
-        sumiClientResultSuppressed: sumiResultEvents === 0,
+        sumiClientResultSuppressed: sumiResultEvents == null ? null : sumiResultEvents === 0,
         resultTotalGroups: Math.max(resultRows.length, sqlResultGroups ?? 0),
-        resultTruncated: Boolean(usePopulationTotals && sqlResultGroups != null && sqlResultGroups > resultRows.length),
+        resultTruncated,
         displayTotalGroups: Math.max(sumiDisplayRows.length, sqlDisplayGroups ?? 0),
-        displayTruncated: Boolean(usePopulationTotals && sqlDisplayGroups != null && sqlDisplayGroups > sumiDisplayRows.length),
+        displayTruncated,
         failedTotalGroups: Math.max(sumiFailedRows.length, sqlFailedGroups ?? 0),
-        failedTruncated: Boolean(usePopulationTotals && sqlFailedGroups != null && sqlFailedGroups > sumiFailedRows.length),
+        failedTruncated,
       },
     };
   }

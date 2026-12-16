@@ -4246,6 +4246,8 @@ datasets:
         p50_duration_ms,
         p90_duration_ms,
         SUM(event_count) OVER () AS total_all_events,
+        SUM(CASE WHEN model_name = 'Aoi (is_comic_img)' OR LOWER(model_name) = 'aoi' THEN event_count ELSE 0 END) OVER () AS total_aoi_events,
+        SUM(CASE WHEN LOWER(model_name) = 'sumi' THEN event_count ELSE 0 END) OVER () AS total_sumi_result_events,
         COUNT(*) OVER () AS total_groups
       FROM agg
       ORDER BY app_version DESC, model_name ASC, event_count DESC
@@ -4292,6 +4294,7 @@ datasets:
         p50_duration_ms,
         p90_duration_ms,
         SUM(event_count) OVER () AS total_all_events,
+        SUM(CASE WHEN is_success = 'true' THEN event_count ELSE 0 END) OVER () AS total_success_events,
         COUNT(*) OVER () AS total_groups
       FROM agg
       ORDER BY app_version DESC, event_count DESC

@@ -86,10 +86,13 @@ class PrefetchTest(unittest.TestCase):
         self.assertIn("total_groups", anom_sql)
         self.assertIn("'remote_rollback'", anom_sql)
 
-        # Image datasets carry population totals alongside bounded rows
+        # Image datasets carry population totals and numerators alongside bounded rows
         for name in ("model_rollout_image_result", "model_rollout_sumi_display", "model_rollout_sumi_failed"):
             self.assertIn("total_all_events", datasets[name], name)
             self.assertIn("total_groups", datasets[name], name)
+        self.assertIn("total_aoi_events", datasets["model_rollout_image_result"])
+        self.assertIn("total_sumi_result_events", datasets["model_rollout_image_result"])
+        self.assertIn("total_success_events", datasets["model_rollout_sumi_display"])
 
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp) / "queries.json"
