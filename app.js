@@ -7,6 +7,7 @@ const SECTION_META = {
   frame: { title: "流畅度", desc: "app_frame_performance 卡顿率分布、最卡页面与版本对比（1% 采样）" },
   startup: { title: "冷启动", desc: "process→onCreate、onCreate 方法体、到上报点的总耗时" },
   messages: { title: "收发消息", desc: "回复完成率、首字与总耗时分位、失败原因与网络类型（1% 采样）" },
+  model_rollout: { title: "Chat 多模型放量监控", desc: "多模型重构（二期 / 三期）异常护栏、切流对比与 Aoi / Sumi 生图监控（按需全量查询）" },
   socket: { title: "WS 连接", desc: "连接成功率、失败与断开原因、连接耗时与会话时长（APP-15643 发版放量后生效）" },
   payment: { title: "支付漏斗", desc: "purchase_intent → checkout → 订单确认的分步转化、取消率与各步耗时（APP-15643 发版放量后生效）" },
   perf: { title: "FPS / 内存", desc: "app_performance（APP-15329 发版放量后生效）" },
@@ -172,6 +173,17 @@ async function queryDatasets(names, extra = {}) {
     const cached = window.ApmPrefetch?.lookup(names, params);
     if (cached) return cached;
   }
+  try {
+    return await queryDatasetsDirect(names, params);
+  } catch (error) {
+    if (!isAsyncDegradation(error)) throw error;
+    const entries = [];
+    for (const name of names) entries.push([name, await enqueueExportDataset(name, params)]);
+    return Object.fromEntries(entries);
+  }
+}
+
+async function queryOnDemandDatasets(names, params) {
   try {
     return await queryDatasetsDirect(names, params);
   } catch (error) {
@@ -1326,6 +1338,43 @@ window.addEventListener("message", event => {
   applyAnrViewStatus(event.data);
 });
 
+async function loadModelRollout(isCurrent) {
+  const root = $("sec-model_rollout");
+  const { date_start, date_end } = dateParams();
+  if (!date_start || !date_end || date_start > date_end) {
+    throw new Error("请选择有效日期范围");
+  }
+  const params = { date_start, date_end };
+  if (!state.renderedSections.has("model_rollout")) {
+    root.disposeCharts?.();
+    root.disposeCharts = null;
+    root.innerHTML = '<div class="mr-loading-box">正在按需全量查询多模型放量监控数据（异常护栏、收发流切流、首包首字、断流错误与 Aoi / Sumi 生图）…</div>';
+  }
+  try {
+    const [guardrail, cutover, image] = await Promise.all([
+      queryOnDemandDatasets(["model_rollout_anomaly_summary", "model_rollout_anomaly_recent"], params),
+      queryOnDemandDatasets(["model_rollout_stream_result", "model_rollout_first_render", "model_rollout_chat_error"], params),
+      queryOnDemandDatasets(["model_rollout_image_result", "model_rollout_sumi_display", "model_rollout_sumi_failed"], params),
+    ]);
+    if (!isCurrent()) return;
+    window.ModelRolloutView.render(root, {
+      anomalySummary: guardrail.model_rollout_anomaly_summary,
+      anomalyRecent: guardrail.model_rollout_anomaly_recent,
+      streamResult: cutover.model_rollout_stream_result,
+      firstRender: cutover.model_rollout_first_render,
+      chatError: cutover.model_rollout_chat_error,
+      imageResult: image.model_rollout_image_result,
+      sumiDisplay: image.model_rollout_sumi_display,
+      sumiFailed: image.model_rollout_sumi_failed,
+    }, date_start, date_end);
+  } catch (error) {
+    if (isCurrent() && !state.renderedSections.has("model_rollout")) {
+      root.innerHTML = '<div class="mr-loading-box">未能加载多模型放量监控数据，请检查日期后重新运行查询。</div>';
+    }
+    throw error;
+  }
+}
+
 const LOADERS = {
   stability: loadStability,
   anr: loadAnr,
@@ -1353,6 +1402,7 @@ const LOADERS = {
   frame: loadFrame,
   startup: loadStartup,
   messages: loadMessages,
+  model_rollout: loadModelRollout,
   socket: loadSocket,
   payment: loadPayment,
   perf: loadPerf,
@@ -1361,11 +1411,20 @@ const LOADERS = {
   tracking: loadTracking,
 };
 
-let currentSection = location.hash === "#replay" ? "replay" : "anr";
-// Replay includes today's in-progress UTC partition. Keep the CPU snapshot dates intact.
+const LIVE_SECTIONS = new Set(["replay", "model_rollout"]);
+function rangeKey(section) {
+  return LIVE_SECTIONS.has(section) ? section : "default";
+}
+
+let currentSection = location.hash === "#replay"
+  ? "replay"
+  : location.hash === "#model-rollout"
+    ? "model_rollout"
+    : "anr";
+// Replay and rollout monitor include today's in-progress UTC partition. Keep the CPU snapshot dates intact.
 const savedRanges = new Map();
 function selectRange(section) {
-  const key = section === "replay" ? "replay" : "default";
+  const key = rangeKey(section);
   const saved = savedRanges.get(key);
   if (saved) {
     $("startDate").value = saved.start;
@@ -1435,8 +1494,8 @@ async function runSection(name, { force = false, silent = false } = {}) {
 
 function switchSection(name) {
   if (name !== currentSection) setStatus("");
-  if ((currentSection === "replay") !== (name === "replay")) {
-    savedRanges.set(currentSection === "replay" ? "replay" : "default", {
+  if (rangeKey(currentSection) !== rangeKey(name)) {
+    savedRanges.set(rangeKey(currentSection), {
       start: $("startDate").value, end: $("endDate").value,
       days: document.querySelector("#quickRange .active")?.dataset.days,
     });
@@ -1466,7 +1525,7 @@ function beijingDate(daysFromToday) {
 
 function setQuickRange(days) {
   state.dateRangeMode = "quick";
-  if (currentSection === "replay") {
+  if (LIVE_SECTIONS.has(currentSection)) {
     const today = new Date().toISOString().slice(0,10);
     $("startDate").value = new Date(Date.parse(today) - (days-1)*86400000).toISOString().slice(0,10);
     $("endDate").value = today;
@@ -1476,6 +1535,13 @@ function setQuickRange(days) {
   $("startDate").value = beijingDate(-days);
   $("endDate").value = beijingDate(-1);
   state.dateRangeMode = "custom";
+}
+
+function invalidateSection(name) {
+  delete state.loadedSections[name];
+  sectionRequests.delete(name);
+  if (name === "anr") cancelPendingAnr?.();
+  clearSectionLoading(name);
 }
 
 function invalidateAll() {
@@ -1493,7 +1559,8 @@ document.querySelectorAll("#quickRange .quick-chip").forEach((chip) => {
   chip.addEventListener("click", () => {
     document.querySelectorAll("#quickRange .quick-chip").forEach((c) => c.classList.toggle("active", c === chip));
     setQuickRange(Number(chip.dataset.days));
-    invalidateAll();
+    if (LIVE_SECTIONS.has(currentSection)) invalidateSection(currentSection);
+    else invalidateAll();
     runSection(currentSection, { force: true });
   });
 });
@@ -1506,8 +1573,12 @@ document.querySelectorAll("#quickRange .quick-chip").forEach((chip) => {
 });
 
 $("refreshBtn").addEventListener("click", () => {
-  state.bypassSnapshot = true;
-  invalidateAll();
+  if (LIVE_SECTIONS.has(currentSection)) {
+    invalidateSection(currentSection);
+  } else {
+    state.bypassSnapshot = true;
+    invalidateAll();
+  }
   runSection(currentSection, { force: true });
 });
 

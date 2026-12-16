@@ -7,6 +7,7 @@
   <title>Emochi Android 质量大盘</title>
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="anr-replay.css" />
+  <link rel="stylesheet" href="model-rollout.css" />
   <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
 </head>
 
@@ -38,6 +39,9 @@
         </button>
         <button class="nav-item" data-section="messages">
           <span class="nav-ico">💬</span> 收发消息
+        </button>
+        <button class="nav-item" data-section="model_rollout">
+          <span class="nav-ico">🧪</span> 多模型放量
         </button>
         <button class="nav-item" data-section="socket">
           <span class="nav-ico">🔌</span> WS 连接
@@ -208,6 +212,7 @@
       </section>
 
       <section id="sec-replay" class="view" aria-label="ANR 行为回溯"></section>
+      <section id="sec-model_rollout" class="view" aria-label="Chat 多模型放量监控"></section>
 
       <!-- 流畅度 -->
       <section id="sec-frame" class="view">
@@ -944,6 +949,8 @@
   <script src="anr-loader.js"></script>
   <script src="anr-replay.js"></script>
   <script src="anr-replay-view.js"></script>
+  <script src="model-rollout.js"></script>
+  <script src="model-rollout-view.js"></script>
   <script src="app.js"></script>
 </body>
 
