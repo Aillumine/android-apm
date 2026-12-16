@@ -14,6 +14,17 @@ from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
+ON_DEMAND_DATASETS = frozenset({
+    "anr_replay",
+    "model_rollout_anomaly_summary",
+    "model_rollout_anomaly_recent",
+    "model_rollout_stream_result",
+    "model_rollout_first_render",
+    "model_rollout_chat_error",
+    "model_rollout_image_result",
+    "model_rollout_sumi_display",
+    "model_rollout_sumi_failed",
+})
 PARAM = re.compile(r"(?<![\w:]):(date_start|date_end|use_date_end|jank_threshold|cold_threshold_ms|snapshot_etl|record_kind|cursor_event_timestamp|cursor_event_id|event_id|event_date|event_hour)\b")
 
 
@@ -91,7 +102,7 @@ def main():
     if len(source) < 44 or "anr_payload" not in source or "anr_details" not in source:
         raise ValueError("manifest dataset inventory is incomplete")
     queries = {name: {"sql": render(sql, {**params, **defaults})[0], "params": render(sql, {**params, **defaults})[1]}
-               for name, sql in source.items() if name != "anr_replay"}
+               for name, sql in source.items() if name not in ON_DEMAND_DATASETS}
     if args.snapshot_etl:
         for kind in ("all", "canonical", "candidate"):
             sql, used = render(source["anr_page"], {

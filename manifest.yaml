@@ -3763,3 +3763,422 @@ datasets:
       FROM sampled s, LATERAL JSON_EACH(s.event_params) j
       WHERE j.`key` IN ('anr_status','device_ram_mb') OR j.`key` REGEXP '^anr_data_v1_[0-9]{3}$'
       GROUP BY s.event_id, s.event_date, s.event_timestamp, s.app_version, s.os_version, s.eligible
+
+  # ---------- Chat 多模型重构放量监控（按需查询，不进入每日预取，PR #2113） ----------
+  # 1A. 异常护栏汇总（chat_model_plugin_anomaly，严禁采样，健康基线 = 0）
+  model_rollout_anomaly_summary:
+    cache_ttl: 300
+    params: [date_start, date_end]
+    sql: |
+      WITH dedup AS (
+        SELECT
+          v.event_date,
+          COALESCE(NULLIF(GET_JSON_STRING(v.app_info, '$.version'), ''), 'unknown') AS app_version,
+          COALESCE(NULLIF(v.user_pseudo_id, ''), NULLIF(v.user_id, '')) AS user_key,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.plugin_id'), ''), 'unknown') AS plugin_id,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.route_kind'), ''), 'unknown') AS route_kind,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.anomaly_type'), ''), 'unknown') AS anomaly_type,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.stage'), ''), '-') AS stage,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.event_name'), ''), '-') AS param_event_name,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.reason'), ''), '-') AS reason,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.error_class'), ''), '-') AS error_class,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.active_leases'), '') AS DOUBLE) AS BIGINT) AS active_leases,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.stale_drops'), '') AS DOUBLE) AS BIGINT) AS stale_drops,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.degraded_delta'), '') AS DOUBLE) AS BIGINT) AS degraded_delta,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.degraded_count'), '') AS DOUBLE) AS BIGINT) AS degraded_count,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.mismatch_count'), '') AS DOUBLE) AS BIGINT) AS mismatch_count,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.isolated_failure_count'), '') AS DOUBLE) AS BIGINT) AS isolated_failure_count,
+          ROW_NUMBER() OVER (
+            PARTITION BY COALESCE(
+              NULLIF(v.event_id, ''),
+              CONCAT(
+                CAST(v.event_timestamp AS VARCHAR), '-',
+                COALESCE(v.user_pseudo_id, ''), '-',
+                COALESCE(GET_JSON_STRING(v.event_params, '$.anomaly_type'), '')
+              )
+            )
+            ORDER BY v.ingest_timestamp DESC, v.etl_time DESC, v.event_timestamp DESC
+          ) AS rn
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android'
+          AND v.event_name = 'chat_model_plugin_anomaly'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+      )
+      SELECT
+        event_date,
+        app_version,
+        plugin_id,
+        route_kind,
+        anomaly_type,
+        stage,
+        param_event_name AS event_name,
+        reason,
+        error_class,
+        COUNT(*) AS anomaly_events,
+        COUNT(DISTINCT user_key) AS affected_users,
+        COALESCE(MAX(active_leases), 0) AS max_active_leases,
+        COALESCE(SUM(stale_drops), 0) AS sum_stale_drops,
+        COALESCE(SUM(degraded_delta), 0) AS sum_degraded_delta,
+        COALESCE(MAX(degraded_count), 0) AS max_degraded_count,
+        COALESCE(SUM(mismatch_count), 0) AS sum_mismatch_count,
+        COALESCE(SUM(isolated_failure_count), 0) AS sum_isolated_failures
+      FROM dedup
+      WHERE rn = 1
+      GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
+      ORDER BY event_date DESC, anomaly_events DESC
+      LIMIT 500
+  # 1B. 异常护栏最近 100 条明细（chat_model_plugin_anomaly，严禁采样）
+  model_rollout_anomaly_recent:
+    cache_ttl: 300
+    params: [date_start, date_end]
+    sql: |
+      WITH dedup AS (
+        SELECT
+          v.event_date,
+          v.event_timestamp,
+          v.event_id,
+          COALESCE(NULLIF(GET_JSON_STRING(v.app_info, '$.version'), ''), 'unknown') AS app_version,
+          COALESCE(NULLIF(GET_JSON_STRING(v.device, '$.mobile_model_name'), ''), '-') AS device_model,
+          COALESCE(NULLIF(GET_JSON_STRING(v.device, '$.operating_system_version'), ''), '-') AS os_version,
+          MD5(NULLIF(COALESCE(NULLIF(v.user_pseudo_id, ''), NULLIF(v.user_id, '')), '')) AS device_key,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.plugin_id'), ''), 'unknown') AS plugin_id,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.route_kind'), ''), 'unknown') AS route_kind,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.anomaly_type'), ''), 'unknown') AS anomaly_type,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.stage'), ''), '-') AS stage,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.event_name'), ''), '-') AS param_event_name,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.reason'), ''), '-') AS reason,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.error_class'), ''), '-') AS error_class,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.active_leases'), '') AS DOUBLE) AS BIGINT) AS active_leases,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.stale_drops'), '') AS DOUBLE) AS BIGINT) AS stale_drops,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.degraded_delta'), '') AS DOUBLE) AS BIGINT) AS degraded_delta,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.degraded_count'), '') AS DOUBLE) AS BIGINT) AS degraded_count,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.mismatch_count'), '') AS DOUBLE) AS BIGINT) AS mismatch_count,
+          CAST(CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.isolated_failure_count'), '') AS DOUBLE) AS BIGINT) AS isolated_failure_count,
+          ROW_NUMBER() OVER (
+            PARTITION BY COALESCE(
+              NULLIF(v.event_id, ''),
+              CONCAT(
+                CAST(v.event_timestamp AS VARCHAR), '-',
+                COALESCE(v.user_pseudo_id, ''), '-',
+                COALESCE(GET_JSON_STRING(v.event_params, '$.anomaly_type'), '')
+              )
+            )
+            ORDER BY v.ingest_timestamp DESC, v.etl_time DESC, v.event_timestamp DESC
+          ) AS rn
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android'
+          AND v.event_name = 'chat_model_plugin_anomaly'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+      )
+      SELECT
+        event_date,
+        event_timestamp,
+        event_id,
+        app_version,
+        device_model,
+        os_version,
+        device_key,
+        plugin_id,
+        route_kind,
+        anomaly_type,
+        stage,
+        param_event_name AS event_name,
+        reason,
+        error_class,
+        active_leases,
+        stale_drops,
+        degraded_delta,
+        degraded_count,
+        mismatch_count,
+        isolated_failure_count
+      FROM dedup
+      WHERE rn = 1
+      ORDER BY event_timestamp DESC, event_id DESC
+      LIMIT 100
+  # 2. 收发流终态与耗时切流对比（chat_stream_result，全量无采样以覆盖 Staging / 小流量灰度）
+  model_rollout_stream_result:
+    cache_ttl: 300
+    params: [date_start, date_end]
+    sql: |
+      WITH base AS (
+        SELECT
+          COALESCE(NULLIF(GET_JSON_STRING(v.app_info, '$.version'), ''), 'unknown') AS app_version,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.chat_service'), ''), '(unknown)') AS chat_service,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.model_plugin_id'), ''), '(pre-2113)') AS model_plugin_id,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.model_route_kind'), ''), '(pre-2113)') AS model_route_kind,
+          COALESCE(NULLIF(v.user_pseudo_id, ''), NULLIF(v.user_id, '')) AS user_key,
+          GET_JSON_STRING(v.event_params, '$.result') AS result,
+          GET_JSON_STRING(v.event_params, '$.interrupt_reason') AS interrupt_reason,
+          GET_JSON_STRING(v.event_params, '$.exit_during_stream') AS exit_during_stream,
+          CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.first_content_ms'), '') AS DOUBLE) AS first_content_ms,
+          CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.total_ms'), '') AS DOUBLE) AS total_ms
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android'
+          AND v.event_name = 'chat_stream_result'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+      )
+      SELECT
+        app_version,
+        chat_service,
+        model_plugin_id,
+        model_route_kind,
+        COUNT(*) AS streams,
+        COUNT(DISTINCT user_key) AS users,
+        ROUND(SUM(CASE WHEN result = 'completed' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS completed_rate,
+        ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND interrupt_reason = 'timeout' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS timeout_ratio,
+        ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND interrupt_reason = 'network' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS network_ratio,
+        ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND interrupt_reason = 'server' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS server_ratio,
+        ROUND(SUM(CASE WHEN COALESCE(result, '') <> 'completed' AND (interrupt_reason IS NULL OR interrupt_reason = '' OR interrupt_reason NOT IN ('timeout', 'network', 'server')) THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS other_failed_ratio,
+        ROUND(percentile_approx(CASE WHEN result = 'completed' AND first_content_ms >= 0 THEN first_content_ms END, 0.50), 0) AS p50_first_content_ms,
+        ROUND(percentile_approx(CASE WHEN result = 'completed' AND first_content_ms >= 0 THEN first_content_ms END, 0.90), 0) AS p90_first_content_ms,
+        ROUND(percentile_approx(CASE WHEN result = 'completed' AND total_ms >= 0 THEN total_ms END, 0.50), 0) AS p50_total_ms,
+        ROUND(percentile_approx(CASE WHEN result = 'completed' AND total_ms >= 0 THEN total_ms END, 0.90), 0) AS p90_total_ms,
+        ROUND(SUM(CASE WHEN exit_during_stream IS NOT NULL AND exit_during_stream <> '' AND exit_during_stream <> 'none' THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS exit_during_stream_ratio
+      FROM base
+      GROUP BY 1, 2, 3, 4
+      ORDER BY
+        CASE WHEN model_route_kind <> '(pre-2113)' THEN 0 ELSE 1 END ASC,
+        streams DESC
+      LIMIT 500
+  # 3. 首包 / 首字耗时切流对比（chat_stream_first_render，全量无采样）
+  model_rollout_first_render:
+    cache_ttl: 300
+    params: [date_start, date_end]
+    sql: |
+      WITH base AS (
+        SELECT
+          COALESCE(NULLIF(GET_JSON_STRING(v.app_info, '$.version'), ''), 'unknown') AS app_version,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.chat_service'), ''), '(unknown)') AS chat_service,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.model_plugin_id'), ''), '(pre-2113)') AS model_plugin_id,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.model_route_kind'), ''), '(pre-2113)') AS model_route_kind,
+          COALESCE(NULLIF(v.user_pseudo_id, ''), NULLIF(v.user_id, '')) AS user_key,
+          GET_JSON_STRING(v.event_params, '$.is_streaming') AS is_streaming,
+          CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.first_chunk_ms'), '') AS DOUBLE) AS first_chunk_ms,
+          CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.first_content_ms'), '') AS DOUBLE) AS first_content_ms
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android'
+          AND v.event_name = 'chat_stream_first_render'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+      )
+      SELECT
+        app_version,
+        chat_service,
+        model_plugin_id,
+        model_route_kind,
+        COUNT(*) AS renders,
+        COUNT(DISTINCT user_key) AS users,
+        ROUND(SUM(CASE WHEN is_streaming IN ('true', '1') THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 6) AS streaming_ratio,
+        ROUND(percentile_approx(CASE WHEN first_chunk_ms >= 0 THEN first_chunk_ms END, 0.50), 0) AS p50_first_chunk_ms,
+        ROUND(percentile_approx(CASE WHEN first_chunk_ms >= 0 THEN first_chunk_ms END, 0.90), 0) AS p90_first_chunk_ms,
+        ROUND(percentile_approx(CASE WHEN first_content_ms >= 0 THEN first_content_ms END, 0.50), 0) AS p50_first_content_ms,
+        ROUND(percentile_approx(CASE WHEN first_content_ms >= 0 THEN first_content_ms END, 0.90), 0) AS p90_first_content_ms
+      FROM base
+      GROUP BY 1, 2, 3, 4
+      ORDER BY
+        CASE WHEN model_route_kind <> '(pre-2113)' THEN 0 ELSE 1 END ASC,
+        renders DESC
+      LIMIT 500
+  # 4. 断流与发送错误切流对比（chat_error 关联 chat_stream_result 算错误率）
+  model_rollout_chat_error:
+    cache_ttl: 300
+    params: [date_start, date_end]
+    sql: |
+      WITH err AS (
+        SELECT
+          COALESCE(NULLIF(GET_JSON_STRING(v.app_info, '$.version'), ''), 'unknown') AS app_version,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.model'), ''), '(unknown)') AS model,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.model_plugin_id'), ''), '(pre-2113)') AS model_plugin_id,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.model_route_kind'), ''), '(pre-2113)') AS model_route_kind,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.failure_kind'), ''), '(unknown)') AS failure_kind,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.type'), ''), 'unknown') AS err_type,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.statusCode'), ''), '-') AS status_code,
+          COUNT(*) AS error_count,
+          COUNT(DISTINCT COALESCE(NULLIF(v.user_pseudo_id, ''), NULLIF(v.user_id, ''))) AS affected_users,
+          SUM(CASE WHEN GET_JSON_STRING(v.event_params, '$.wsConnected') IN ('false', '0') THEN 1 ELSE 0 END) AS ws_disconnected_cnt,
+          SUM(CASE WHEN GET_JSON_STRING(v.event_params, '$.is_vpn') IN ('true', '1') THEN 1 ELSE 0 END) AS vpn_cnt
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android'
+          AND v.event_name = 'chat_error'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+        GROUP BY 1, 2, 3, 4, 5, 6, 7
+      ),
+      streams AS (
+        SELECT
+          COALESCE(NULLIF(GET_JSON_STRING(v.app_info, '$.version'), ''), 'unknown') AS app_version,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.chat_service'), ''), '(unknown)') AS model,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.model_plugin_id'), ''), '(pre-2113)') AS model_plugin_id,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.model_route_kind'), ''), '(pre-2113)') AS model_route_kind,
+          COUNT(*) AS stream_count
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android'
+          AND v.event_name = 'chat_stream_result'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+        GROUP BY 1, 2, 3, 4
+      )
+      SELECT
+        e.app_version,
+        e.model,
+        e.model_plugin_id,
+        e.model_route_kind,
+        e.failure_kind,
+        e.err_type AS `type`,
+        e.status_code AS statusCode,
+        e.error_count,
+        e.affected_users,
+        COALESCE(s.stream_count, 0) AS stream_count,
+        ROUND(e.error_count / NULLIF(s.stream_count, 0), 6) AS error_rate_vs_streams,
+        e.ws_disconnected_cnt,
+        e.vpn_cnt
+      FROM err e
+      LEFT JOIN streams s
+        ON s.app_version = e.app_version
+       AND s.model = e.model
+       AND s.model_plugin_id = e.model_plugin_id
+       AND s.model_route_kind = e.model_route_kind
+      ORDER BY
+        CASE WHEN e.model_route_kind <> '(pre-2113)' THEN 0 ELSE 1 END ASC,
+        e.error_count DESC
+      LIMIT 500
+  # 5A. Aoi / Sumi 生图结果监控（chat_image_generate_result：兼容 result/status 与 Aoi is_comic_img）
+  model_rollout_image_result:
+    cache_ttl: 300
+    params: [date_start, date_end]
+    sql: |
+      WITH agg AS (
+        SELECT
+          COALESCE(NULLIF(GET_JSON_STRING(v.app_info, '$.version'), ''), 'unknown') AS app_version,
+          CASE
+            WHEN NULLIF(GET_JSON_STRING(v.event_params, '$.model_name'), '') IS NOT NULL
+              THEN GET_JSON_STRING(v.event_params, '$.model_name')
+            WHEN GET_JSON_STRING(v.event_params, '$.is_comic_img') IN ('true', '1')
+              THEN 'Aoi (is_comic_img)'
+            ELSE '(unspecified)'
+          END AS model_name,
+          COALESCE(
+            NULLIF(GET_JSON_STRING(v.event_params, '$.result'), ''),
+            NULLIF(GET_JSON_STRING(v.event_params, '$.status'), ''),
+            'unknown'
+          ) AS status,
+          COUNT(*) AS event_count,
+          COUNT(DISTINCT COALESCE(NULLIF(v.user_pseudo_id, ''), NULLIF(v.user_id, ''))) AS users,
+          ROUND(percentile_approx(
+            CASE WHEN CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.duration_ms'), '') AS DOUBLE) >= 0
+                 THEN CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.duration_ms'), '') AS DOUBLE) END, 0.50
+          ), 0) AS p50_duration_ms,
+          ROUND(percentile_approx(
+            CASE WHEN CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.duration_ms'), '') AS DOUBLE) >= 0
+                 THEN CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.duration_ms'), '') AS DOUBLE) END, 0.90
+          ), 0) AS p90_duration_ms
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android'
+          AND v.event_name = 'chat_image_generate_result'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+        GROUP BY 1, 2, 3
+      )
+      SELECT
+        app_version,
+        model_name,
+        status,
+        event_count,
+        users,
+        ROUND(event_count / NULLIF(SUM(event_count) OVER (PARTITION BY app_version, model_name), 0), 6) AS status_ratio,
+        p50_duration_ms,
+        p90_duration_ms
+      FROM agg
+      ORDER BY app_version DESC, model_name ASC, event_count DESC
+      LIMIT 300
+  # 5B. Sumi 客户端生图展示辅表（chat_image_display_result，model_name = 'Sumi'）
+  model_rollout_sumi_display:
+    cache_ttl: 300
+    params: [date_start, date_end]
+    sql: |
+      WITH agg AS (
+        SELECT
+          COALESCE(NULLIF(GET_JSON_STRING(v.app_info, '$.version'), ''), 'unknown') AS app_version,
+          CASE
+            WHEN GET_JSON_STRING(v.event_params, '$.is_success') IN ('true', '1') THEN 'true'
+            WHEN GET_JSON_STRING(v.event_params, '$.is_success') IN ('false', '0') THEN 'false'
+            ELSE 'unknown'
+          END AS is_success,
+          COUNT(*) AS event_count,
+          COUNT(DISTINCT COALESCE(NULLIF(v.user_pseudo_id, ''), NULLIF(v.user_id, ''))) AS users,
+          ROUND(percentile_approx(
+            CASE WHEN CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.duration_ms'), '') AS DOUBLE) >= 0
+                 THEN CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.duration_ms'), '') AS DOUBLE) END, 0.50
+          ), 0) AS p50_duration_ms,
+          ROUND(percentile_approx(
+            CASE WHEN CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.duration_ms'), '') AS DOUBLE) >= 0
+                 THEN CAST(NULLIF(GET_JSON_STRING(v.event_params, '$.duration_ms'), '') AS DOUBLE) END, 0.90
+          ), 0) AS p90_duration_ms
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android'
+          AND v.event_name = 'chat_image_display_result'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+          AND GET_JSON_STRING(v.event_params, '$.model_name') = 'Sumi'
+        GROUP BY 1, 2
+      )
+      SELECT
+        app_version,
+        is_success,
+        event_count,
+        users,
+        ROUND(event_count / NULLIF(SUM(event_count) OVER (PARTITION BY app_version), 0), 6) AS status_ratio,
+        p50_duration_ms,
+        p90_duration_ms
+      FROM agg
+      ORDER BY app_version DESC, event_count DESC
+      LIMIT 200
+  # 5C. Sumi 客户端生图失败归因辅表（chat_image_generate_failed，model_name = 'Sumi'）
+  model_rollout_sumi_failed:
+    cache_ttl: 300
+    params: [date_start, date_end]
+    sql: |
+      WITH agg AS (
+        SELECT
+          COALESCE(NULLIF(GET_JSON_STRING(v.app_info, '$.version'), ''), 'unknown') AS app_version,
+          COALESCE(NULLIF(GET_JSON_STRING(v.event_params, '$.error_type'), ''), 'unknown') AS error_type,
+          COUNT(*) AS event_count,
+          COUNT(DISTINCT COALESCE(NULLIF(v.user_pseudo_id, ''), NULLIF(v.user_id, ''))) AS users
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android'
+          AND v.event_name = 'chat_image_generate_failed'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+          AND GET_JSON_STRING(v.event_params, '$.model_name') = 'Sumi'
+        GROUP BY 1, 2
+      )
+      SELECT
+        app_version,
+        error_type,
+        event_count,
+        users,
+        ROUND(event_count / NULLIF(SUM(event_count) OVER (PARTITION BY app_version), 0), 6) AS share_within_version
+      FROM agg
+      ORDER BY app_version DESC, event_count DESC
+      LIMIT 200
