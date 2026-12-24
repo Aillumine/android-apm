@@ -265,7 +265,19 @@ function loadOriginal(details, pre, id, needle) {
       const body = typeof window.readAnrBody === "function" ? await window.readAnrBody(id) : null;
       const original = body ? body.longmsg : await window.readAnrLongMsg(id);
       pre.replaceChildren();
-      appendOriginal(pre, original, needle);
+      if (!body?.legacyError) appendOriginal(pre, original, needle);
+      if (window.AnrAttribution.enhanced) {
+        const exit = DATA.events[id].anr_type || body?.exitType;
+        const trigger = body?.association === "process_time_correlated" ? DATA.anrEvents[id].trigger : null;
+        const diagnosis = window.AnrEvidence.diagnosis(body?.main_stack, body?.stall, exit, trigger, body?.association, body?.legacyError);
+        if (!body) {
+          diagnosis.label = DATA.anrEvents[id].stackFamilyV2 || "快照无增强分类";
+          diagnosis.note = "当前快照只有日志或分类标签。请在顶部全部 ANR 查询该事件的实际附件。";
+        }
+        const panel = window.AnrEvidence.panel(diagnosis, body?.stall);
+        if (body?.legacyError) return pre.replaceWith(panel);
+        pre.before(panel);
+      }
       if (body) {
         const note = document.createElement("p");
         note.textContent = `客户端关联：${body.association || "missing"}。规则关联不等于严格证明是同一次卡顿。`;

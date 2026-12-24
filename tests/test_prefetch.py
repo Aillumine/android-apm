@@ -1,3 +1,5 @@
+import base64
+import gzip
 import hashlib
 import json
 import subprocess
@@ -15,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class PrefetchTest(unittest.TestCase):
     def test_inventory_and_parameter_rendering(self):
         datasets = datasets_from_manifest((ROOT / "manifest.yaml").read_text())
-        self.assertEqual(len(datasets), 57)
+        self.assertEqual(len(datasets), 58)
         self.assertIn("anr_cpu_range", datasets)
         self.assertIn("anr_replay", datasets)
         self.assertIn("anr_payload", datasets)
@@ -117,6 +119,79 @@ class PrefetchTest(unittest.TestCase):
             if "ods_clickstream_app_event_di" in sql or "ods_clickstream_app_event_parameter_hi" in sql:
                 self.assertRegex(sql, r"event_date (?:< (?:DATE )?'2026-11-10'|<= (?:DATE )?'2026-11-09')", name)
             self.assertNotIn("{{", sql, name)
+
+    def test_anr_stall_fields_stay_optional_and_bounded(self):
+        datasets = datasets_from_manifest((ROOT / "manifest.yaml").read_text())
+        dates = {"date_start": "2026-12-10", "date_end": "2026-12-16", "use_date_end": 1}
+        for name in ("anr_cpu_range", "anr_replay"):
+            off, _ = render(datasets[name], {**dates, "include_stall": 0})
+            on, _ = render(datasets[name], {**dates, "include_stall": 1})
+            self.assertIn("0 = 1 AND", off)
+            self.assertIn("1 = 1 AND", on)
+            self.assertIn("^anr_stall_v1(_[0-9]{3})?$", on)
+            self.assertIn("300", on)
+        self.assertIn("AS stall_count", datasets["anr_summary"])
+        self.assertIn("AS stall_json", datasets["anr_page"])
+        self.assertIn(":record_kind = 'stall'", datasets["anr_page"])
+        self.assertIn("LIMIT 101", datasets["anr_page"])
+        self.assertIn("LIMIT 1", datasets["anr_event_body"])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            queries = root / "queries.json"
+            cmd = ["python3", str(ROOT / "scripts/prepare_prefetch.py"), "--as-of", "2026-12-17", "--output", str(queries)]
+            subprocess.run(cmd, check=True, capture_output=True)
+            normal = json.loads(queries.read_text())["datasets"]
+            self.assertNotIn("anr_stack_payload", normal)
+            subprocess.run(cmd + ["--stack-labels", "--snapshot-etl", "2026-12-17 01:30:00"], check=True, capture_output=True)
+            enabled = json.loads(queries.read_text())["datasets"]
+            self.assertEqual(list(enabled), ["anr_stack_payload"])
+            sql = " ".join(enabled["anr_stack_payload"]["sql"].split())
+            self.assertIn("2026-12-17 01:30:00", sql)
+            self.assertIn("PARTITION BY s.event_id ORDER BY s.ingest_timestamp DESC, s.etl_time DESC, "
+                          "s.event_timestamp DESC, s.event_date DESC, s.hr DESC, s.record_fingerprint DESC", sql)
+            self.assertLess(sql.index("r.event_rank = 1"), sql.index("FROM selected v, LATERAL JSON_EACH(v.event_params)"))
+            self.assertIn("AS source_conflict", sql)
+            self.assertNotIn("anr_stall_v1", sql)
+
+    def test_ranked_stack_payload_never_recombines_events_and_keeps_failure_counts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            queries = root / "queries.json"
+            subprocess.run(["python3", str(ROOT / "scripts/prepare_prefetch.py"), "--as-of", "2026-12-17",
+                            "--stack-labels", "--output", str(queries)], check=True, capture_output=True)
+            sql = json.loads(queries.read_text())["datasets"]["anr_stack_payload"]["sql"]
+            encoded = base64.b64encode(gzip.compress(json.dumps({
+                "longmsg": "ANR in com.flow.mobile\nReason: Input dispatching timed out",
+                "main_stack": " at android.os.MessageQueue.nativePollOnce(Native method)",
+                "association": "process_time_correlated",
+            }).encode())).decode()
+
+            def row(identifier, fingerprint, chunks, copies=1):
+                return {"event_id": identifier, "record_fingerprint": fingerprint,
+                        "event_timestamp": 42000, "event_date": "2026-12-16",
+                        "app_version": "2.2.21", "os_version": "14", "copies": copies,
+                        "source_conflict": int(copies > 1),
+                        "evidence": json.dumps({"anr_status": "captured", **chunks})}
+
+            rows = [
+                row("valid", "selected", {"anr_data_v1_000": encoded}, copies=2),
+                row("incomplete", "new", {"anr_data_v1_001": encoded[32:]}),
+                row("incomplete", "old", {"anr_data_v1_000": encoded[:32]}),
+            ]
+            output = root / "cache"
+            (root / "results").mkdir()
+            (root / "results" / "anr_stack_payload.json").write_text(json.dumps({
+                "rows": rows, "row_count": len(rows), "truncated": False,
+                "query_sha256": hashlib.sha256(sql.encode()).hexdigest(),
+            }))
+            subprocess.run(["node", str(ROOT / "scripts/assemble_anr.mjs"), "2026-12-10", "2026-12-16",
+                            str(output), str(root)], check=True, capture_output=True)
+            data = json.loads(gzip.decompress((output / "2026-12-10_2026-12-16.json.gz").read_bytes()))["data"]
+            self.assertEqual(list(data["events"]), ["valid"])
+            self.assertEqual(data["anrEvents"]["valid"]["stackFamilyV2"], "poll 状态未知")
+            for key, n in {"inputEvents": 2, "invalidEvents": 1, "missingChunkEvents": 1,
+                           "duplicates": 1, "sourceConflicts": 1, "conflicts": 1}.items():
+                self.assertEqual(data["meta"][key], n, key)
 
     def test_incomplete_result_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "incomplete result"):

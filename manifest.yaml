@@ -15,6 +15,9 @@ params:
   snapshot_etl:
     type: string
     default: "9999-12-31 23:59:59"
+  include_stall:
+    type: number
+    default: 0
   record_kind:
     type: string
     default: "all"
@@ -3258,6 +3261,55 @@ datasets:
         AND p.event_name = 'app_crash'
         AND (p.event_param_key IN ('anr_status', 'device_ram_mb')
              OR p.event_param_key LIKE 'anr_data_v1_%')
+  # Opt-in offline grouping. Choose a single record, including its device and version,
+  # before expanding any v1 chunks. Never merge partial bodies from duplicate uploads.
+  anr_stack_payload:
+    params: [date_start, date_end, include_stall, snapshot_etl]
+    sql: |
+      WITH source_rows AS (
+        SELECT v.event_id, v.event_date, v.event_timestamp, v.hr, v.ingest_timestamp,
+               v.etl_time, v.event_params,
+               GET_JSON_STRING(v.app_info, '$.version') AS app_version,
+               GET_JSON_STRING(v.device, '$.operating_system_version') AS os_version,
+               MD5(CONCAT(
+                   COALESCE(CAST(v.event_params AS STRING), ''), '|',
+                   COALESCE(CAST(v.app_info AS STRING), ''), '|',
+                   COALESCE(CAST(v.device AS STRING), '')
+               )) AS record_fingerprint
+        FROM ods_original.ods_clickstream_app_event_v2_hi v
+        WHERE :include_stall = 1
+          AND v.event_date BETWEEN CAST(:date_start AS DATE) AND CAST(:date_end AS DATE)
+          AND v.event_date >= DATE '2026-11-10'
+          AND v.platform = 'Android' AND v.event_name = 'app_crash'
+          AND GET_JSON_STRING(v.app_info, '$.id') = 'com.flow.mobile'
+          AND GET_JSON_STRING(v.app_info, '$.app_id') = 'flowgpt_app'
+          AND COALESCE(v.event_id, '') <> ''
+          AND COALESCE(v.etl_time, CAST('1970-01-01 00:00:00' AS DATETIME)) <= CAST(:snapshot_etl AS DATETIME)
+      ), ranked AS (
+        SELECT s.*,
+               ROW_NUMBER() OVER (
+                   PARTITION BY s.event_id ORDER BY s.ingest_timestamp DESC, s.etl_time DESC,
+                   s.event_timestamp DESC, s.event_date DESC, s.hr DESC, s.record_fingerprint DESC
+               ) AS event_rank,
+               COUNT(*) OVER (PARTITION BY s.event_id) AS copies,
+               MIN(s.record_fingerprint) OVER (PARTITION BY s.event_id) AS first_hash,
+               MAX(s.record_fingerprint) OVER (PARTITION BY s.event_id) AS last_hash
+        FROM source_rows s
+      ), selected AS (
+        SELECT r.*
+        FROM ranked r
+        WHERE r.event_rank = 1 AND r.event_timestamp > 0
+          AND GET_JSON_STRING(r.event_params, '$.exit_reason') = 'anr'
+          AND GET_JSON_STRING(r.event_params, '$.anr_status') IN ('captured','missing_main_stack')
+      )
+      SELECT v.event_date, v.event_id, v.event_timestamp, v.app_version, v.os_version,
+             v.record_fingerprint, v.copies,
+             IF(v.first_hash <> v.last_hash, 1, 0) AS source_conflict,
+             CONCAT('{', ARRAY_JOIN(ARRAY_AGG(CONCAT('"', j.`key`, '":', JSON_STRING(j.`value`))), ','), '}') AS evidence
+      FROM selected v, LATERAL JSON_EACH(v.event_params) j
+      WHERE j.`key` IN ('anr_status','device_ram_mb') OR j.`key` REGEXP '^anr_data_v1_[0-9]{3}$'
+      GROUP BY v.event_date, v.event_id, v.event_timestamp, v.app_version, v.os_version,
+               v.record_fingerprint, v.copies, v.first_hash, v.last_hash
   anr_details:
     params: [date_start, date_end, use_date_end]
     sql: |
@@ -3394,6 +3446,7 @@ datasets:
       )
       SELECT
           COUNT(*) AS anr_total,
+          COALESCE(SUM(CASE WHEN COALESCE(GET_JSON_STRING(a.event_params, '$.anr_stall_v1'), '') <> '' THEN 1 ELSE 0 END), 0) AS stall_count,
           COALESCE(SUM(CASE WHEN a.record_kind = 'canonical' THEN 1 ELSE 0 END), 0) AS canonical_status_count,
           COALESCE(SUM(CASE WHEN a.record_kind = 'canonical' AND a.has_chunk0 = 1 THEN 1 ELSE 0 END), 0) AS canonical_with_chunk0,
           COALESCE(SUM(CASE WHEN a.record_kind = 'candidate' THEN 1 ELSE 0 END), 0) AS candidate_status_count,
@@ -3482,6 +3535,7 @@ datasets:
           FROM anr_events a
           WHERE (
               :record_kind = 'all'
+              OR (:record_kind = 'stall' AND COALESCE(GET_JSON_STRING(a.event_params, '$.anr_stall_v1'), '') <> '')
               OR (:record_kind = 'canonical' AND a.record_kind = 'canonical' AND a.has_chunk0 = 1)
               OR (:record_kind = 'candidate' AND a.record_kind = 'candidate' AND a.has_chunk0 = 1)
           )
@@ -3499,6 +3553,7 @@ datasets:
           p.app_version, p.anr_status, p.record_kind, p.anr_type,
           p.device_ram_mb, GET_JSON_STRING(p.device, '$.mobile_model_name') AS device_model,
           p.has_chunk0, p.probe_json, p.record_fingerprint,
+          GET_JSON_STRING(p.event_params, '$.anr_stall_v1') AS stall_json,
           (
               CASE WHEN GET_JSON_STRING(p.event_params, '$.anr_data_v1_000') IS NOT NULL THEN 1 ELSE 0 END +
               CASE WHEN GET_JSON_STRING(p.event_params, '$.anr_data_v1_001') IS NOT NULL THEN 1 ELSE 0 END +
@@ -3685,7 +3740,7 @@ datasets:
   # Chat timeline v1. Return only diagnostic fields for the latest 300 attachments.
   anr_replay:
     cache_ttl: 300
-    params: [date_start, date_end]
+    params: [date_start, date_end, include_stall]
     sql: |
       WITH tagged AS (
           SELECT v.event_date, v.hr, v.event_id, v.event_timestamp, v.etl_time,
@@ -3730,12 +3785,13 @@ datasets:
       FROM bounded b, LATERAL JSON_EACH(b.event_params) j
       WHERE j.`key` = 'chat_tl_status'
          OR (b.tl_status IN ('attached','partial') AND j.`key` REGEXP '^(chat_tl_[a-z0-9_]+|anr_data_v1_[0-9]{3})$')
+         OR (:include_stall = 1 AND b.tl_status IN ('attached','partial') AND j.`key` REGEXP '^anr_stall_v1(_[0-9]{3})?$')
       GROUP BY b.tl_status, b.status_total, b.group_total, b.event_id, b.event_date, b.event_timestamp,
                b.app_version, b.model, b.device_key, b.etl_time
       ORDER BY b.event_timestamp DESC, b.event_id DESC
   anr_cpu_range:
     cache_ttl: 300
-    params: [date_start, date_end]
+    params: [date_start, date_end, include_stall]
     sql: |
       WITH ranked AS (
         SELECT v.event_id, v.event_date, v.event_timestamp, v.event_params,
@@ -3762,6 +3818,7 @@ datasets:
              CONCAT('{', ARRAY_JOIN(ARRAY_AGG(CONCAT('"', j.`key`, '":', JSON_STRING(j.`value`))), ','), '}') AS evidence
       FROM sampled s, LATERAL JSON_EACH(s.event_params) j
       WHERE j.`key` IN ('anr_status','device_ram_mb') OR j.`key` REGEXP '^anr_data_v1_[0-9]{3}$'
+         OR (:include_stall = 1 AND (j.`key` = 'anr_type' OR j.`key` REGEXP '^anr_stall_v1(_[0-9]{3})?$'))
       GROUP BY s.event_id, s.event_date, s.event_timestamp, s.app_version, s.os_version, s.eligible
 
   # ---------- Chat 多模型重构放量监控（按需查询，不进入每日预取，PR #2113） ----------

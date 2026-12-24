@@ -52,6 +52,7 @@
       if (["job", "service"].includes(info.trigger)) add("component", info.serviceName, id);
       // Older CPU snapshots did not retain stacks. Never turn their absence into zero.
       if (Object.hasOwn(info, "stackFamily")) add("stack", info.stackFamily, id);
+      add("stackV2", info.stackFamilyV2, id);
     }
     for (const row of data.samples) {
       if (!data.events[row.eventId]) throw new Error("CPU 采样引用了未知事件");
@@ -69,7 +70,29 @@
       }
       return { key: group.key, dimension: group.dimension, name: group.name, count: group.ids.size, versions, daily };
     });
-    return { start, end, total: ids.length, groups: list, allAnr: data.meta.allAnr ?? null, invalid: data.meta.invalidEvents || 0, conflicts: data.meta.conflicts || 0, generatedAt: data.meta.generated_at || snapshot.generated_at || null, stackAvailable: data.meta.stackAvailable === true || ids.every(id => Object.hasOwn(data.anrEvents[id], "stackFamily")) };
+    return splitStackRules({
+      start, end, total: ids.length, groups: list, allAnr: data.meta.allAnr ?? null,
+      invalid: data.meta.invalidEvents || 0, conflicts: data.meta.conflicts || 0,
+      duplicates: data.meta.duplicates || 0, sourceConflicts: data.meta.sourceConflicts || 0,
+      missingChunks: data.meta.missingChunkEvents || 0,
+      generatedAt: data.meta.generated_at || snapshot.generated_at || null,
+      stackAvailable: data.meta.stackAvailable === true || ids.every(id => Object.hasOwn(data.anrEvents[id], "stackFamily")),
+    });
+  }
+  // Keep v2 groups outside schema-1 groups so old clients still get their original breakdown.
+  function splitStackRules(population) {
+    const next = population.groups.filter(g => g.dimension === "stackV2");
+    const groups = population.groups.filter(g => g.dimension !== "stackV2");
+    if (next.reduce((n,g) => n + g.count, 0) !== population.total) return {...population, groups};
+    const stackGroupsV2 = next.map(g => ({...g, dimension: "stack", key: "stack\u0000" + g.name}));
+    return {...population, groups, stackGroupsV2};
+  }
+  function enhancedPopulation(population) {
+    const next = population.stackGroupsV2;
+    const complete = Array.isArray(next) && next.every(row => row.dimension === "stack") &&
+      next.reduce((n,g) => n + g.count, 0) === population.total;
+    const groups = population.groups.filter(g => g.dimension !== "stack");
+    return {...population, groups: complete ? groups.concat(next) : groups, stackAvailable: complete};
   }
   function validatePopulation(population) {
     if (!population || shift(population.start, 6) !== population.end || !Number.isSafeInteger(population.total) || population.total < 0 || !Array.isArray(population.groups)) throw new Error("预警汇总无效");
@@ -102,6 +125,7 @@
         if (["job", "service"].includes(info.trigger)) add("component", info.serviceName);
         if (Object.hasOwn(info, "stackFamily")) add("stack", info.stackFamily);
         else population.stackAvailable = false;
+        add("stackV2", info.stackFamilyV2);
         for (const row of samples) {
           if (!(row.cpu > 50)) continue;
           if (row.kind === "thread") add("thread", `${row.parent || "归属未知"} / ${row.name}`);
@@ -115,11 +139,15 @@
         }
         population.total++;
       },
-      finish() { return validatePopulation({ ...population, groups: [...groups.values()] }); },
+      finish() { return validatePopulation(splitStackRules({ ...population, groups: [...groups.values()] })); },
     };
   }
   function compare(current, previous, options = {}) {
     validatePopulation(current); validatePopulation(previous);
+    if (options.enhanced) {
+      current = validatePopulation(enhancedPopulation(current));
+      previous = validatePopulation(enhancedPopulation(previous));
+    }
     if (shift(previous.end, 1) !== current.start) throw new Error("对比窗口必须是连续且不重叠的两周");
     const minDelta = options.minDelta ?? 30, minCount = options.minCount ?? 50, minPercent = options.minPercent ?? 30;
     const before = new Map(previous.groups.map(row => [row.key, row]));

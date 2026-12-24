@@ -12,14 +12,20 @@ if (!output || !runs.length || ![start, end].every(day => /^\d{4}-\d{2}-\d{2}$/.
 const readJson = async path => JSON.parse(await readFile(path, "utf8"));
 const window = {};
 window.parent = window;
-runInNewContext(await readFile(new URL("../anr-loader.js", import.meta.url), "utf8"), {
-  window, location: { search: "" }, document: { getElementById: () => null },
-  URLSearchParams, Blob, DecompressionStream, TextDecoder, Uint8Array, Intl, Date, atob,
-});
+for (const file of ["anr-evidence.js", "anr-alerts.js", "anr-loader.js"]) {
+  runInNewContext(await readFile(new URL("../" + file, import.meta.url), "utf8"), {
+    window, location: { search: "" }, document: { getElementById: () => null },
+    URLSearchParams, Blob, DecompressionStream, TextDecoder, Uint8Array, Intl, Date, atob,
+  });
+}
 const inputs = new Map();
+let stackLabels;
 for (const run of runs) {
   const queries = await readJson(join(run, "queries.json"));
-  for (const name of ["anr_payload", "anr_details"]) {
+  const enabled = Boolean(queries.datasets.anr_stack_payload);
+  if (stackLabels != null && stackLabels !== enabled) throw new Error("Mixed stack rules in ANR prefetch");
+  stackLabels = enabled;
+  for (const name of enabled ? ["anr_stack_payload"] : ["anr_payload", "anr_details"]) {
     const result = await readJson(join(run, "results", name + ".json"));
     const rows = result.rows ?? result.data;
     const hash = createHash("sha256").update(queries.datasets[name].sql).digest("hex");
@@ -32,6 +38,7 @@ for (const run of runs) {
       const day = new Date(time).toISOString().slice(0, 10);
       if (day >= start && day <= end) {
         if (!inputs.has(day)) inputs.set(day, {});
+        if (enabled && inputs.get(day)[name]) throw new Error(`Overlapping ANR input date: ${day}`);
         inputs.get(day)[name] = [];
       }
     }
@@ -56,11 +63,47 @@ const identities = new Map();
 const conflicts = new Set();
 const lowCpuFiles = [];
 let originalBytes = 0;
+const coverage = { inputEvents: 0, invalidEvents: 0, missingChunkEvents: 0, unsupportedVersions: 0, duplicates: 0, sourceConflicts: 0 };
+const seen = new Map();
+async function stackDay(rows) {
+  const daily = { events: {}, anrEvents: {}, samples: [] };
+  for (const row of rows) {
+    const id = row.event_id, copies = Number(row.copies), sourceConflict = Number(row.source_conflict);
+    if (!id || !row.record_fingerprint || !Number.isSafeInteger(copies) || copies < 1 || ![0,1].includes(sourceConflict)) {
+      throw new Error("Missing ranked record metadata");
+    }
+    const identity = row.event_timestamp + ":" + row.record_fingerprint;
+    coverage.duplicates += copies - 1;
+    coverage.sourceConflicts += sourceConflict;
+    if (seen.has(id)) {
+      if (seen.get(id) !== identity) conflicts.add(id);
+      else coverage.duplicates++;
+      continue;
+    }
+    seen.set(id, identity);
+    coverage.inputEvents++;
+    try {
+      const item = await window.AnrAttribution.buildCpuRow(row, {stackLabels:true});
+      if (!item.meta.events) { coverage.unsupportedVersions++; continue; }
+      Object.assign(daily.events, item.events);
+      Object.assign(daily.anrEvents, item.anrEvents);
+      daily.samples.push(...item.samples);
+    } catch (error) {
+      // Keep incomplete and corrupt events in the coverage denominator.
+      coverage.invalidEvents++;
+      if (error.code === "missing_chunks") coverage.missingChunkEvents++;
+    }
+  }
+  return daily;
+}
 for (let time = Date.parse(start); time <= Date.parse(end); time += 86400000) {
   const day = new Date(time).toISOString().slice(0, 10);
   const input = inputs.get(day);
-  if (!input?.anr_payload || !input?.anr_details) throw new Error(`Missing verified date: ${day}`);
-  const daily = await window.AnrAttribution.build(input.anr_payload, input.anr_details, { maxEvents: Infinity });
+  if (stackLabels ? !input?.anr_stack_payload : !input?.anr_payload || !input?.anr_details) {
+    throw new Error(`Missing verified date: ${day}`);
+  }
+  const daily = stackLabels ? await stackDay(input.anr_stack_payload)
+    : await window.AnrAttribution.build(input.anr_payload, input.anr_details, {maxEvents: Infinity});
   dailyResults.push({ day, daily });
   for (const [id, event] of Object.entries(daily.events)) {
     const previous = identities.get(id);
@@ -105,6 +148,12 @@ for (const { day, daily } of dailyResults) {
   }
 }
 data.meta = { cpuMin: 1, lowCpuFiles, events: Object.keys(data.events).length, samples: data.samples.length, conflicts: conflicts.size };
+if (stackLabels) {
+  if (!data.meta.events && (coverage.invalidEvents || conflicts.size)) {
+    throw new Error("No valid ANR records: " + JSON.stringify({...coverage, conflicts: conflicts.size}));
+  }
+  Object.assign(data.meta, coverage);
+}
 const snapshot = { schema: 1, dateStart: start, dateEnd: end, data };
 const summaryBytes = await writeGzip(`${start}_${end}`, snapshot);
 await writeFile(join(output, `${start}_${end}-overview.json`), JSON.stringify(summarizeCpu(snapshot)));

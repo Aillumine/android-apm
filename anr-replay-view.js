@@ -67,7 +67,7 @@
       <p>${esc(info.activity || "")} ${esc(info.inputSubtype || "")}</p>
       <div>${esc(reason)}</div>
       ${top ? `<code>${esc(top)}</code>` : ""}
-      <p>${suggestion(v)} 行为先后不能证明因果。</p>
+      ${v.assessment ? "" : `<p>${suggestion(v)} 行为先后不能证明因果。</p>`}
       ${v.issue ? `<p class="rp-warn">${esc(v.issue)}</p>` : ""}
       ${[["主线程栈",body.main_stack],["关联 longMsg",body.longmsg],["候选 longMsg · 不参与归因",body.unmatched_longmsg]]
         .filter(([,s])=>s).map(([title,s])=>`<details><summary>${title}</summary><pre>${esc(s)}</pre></details>`).join("")}
@@ -94,6 +94,7 @@
           ${diagnosis(v)}
         </div>
       </div>`;
+    if (v.assessment) dialog.querySelector(".rp-proof > div").after(window.AnrEvidence.panel(v.assessment, v.stall));
     const select = dialog.querySelector("select");
     function timeline() {
       dialog.querySelector(".rp-timeline").innerHTML = events.slice().reverse().filter(e =>
@@ -129,7 +130,7 @@
     });
     const height = 46 + 34*actions.length;
     container.style.height = height+"px";
-    container.style.minWidth = (130+stacks.length*100)+"px";
+    container.style.minWidth = (130+stacks.length*(items[0]?.assessment ? 165 : 100))+"px";
     const chart = window.echarts.init(container);
     chart.setOption({
       animation:false, grid:{top:34,bottom:4,left:118,right:4},
@@ -214,7 +215,7 @@
             <td>${esc(time(v.row.crashed_at))}<small>${esc(v.row.app_version)} · ${esc(v.row.model)}</small></td>
             <td>${esc(v.path || empty)}<small>${esc(contexts[v.context])} · ${v.row.tl_status==="partial" ? "部分记录" : "完整记录"}</small></td>
             <td>${v.last ? ago(v.last.ms) : "—"}<small>${esc(anchors[v.anchor])}</small></td>
-            <td>${v.hint}</td><td><span class="rp-tag ${v.body.longmsg ? "rp-good" : ""}">${v.evidence}</span></td>
+            <td>${esc(v.hint)}${v.assessment ? `<small>${esc(v.assessment.level)}</small>` : ""}</td><td><span class="rp-tag ${v.body.longmsg ? "rp-good" : ""}">${v.evidence}</span></td>
             <td><button data-show="${page*perPage+i}">展开 ›</button></td></tr>`).join("")}
           </tbody></table></div>
           ${current.length>perPage ? `<div class="rp-pager"><button data-page="-1" ${!page?"disabled":""}>上一页</button> ${page+1} / ${Math.ceil(current.length/perPage)} <button data-page="1" ${(page+1)*perPage>=current.length?"disabled":""}>下一页</button></div>`:""}

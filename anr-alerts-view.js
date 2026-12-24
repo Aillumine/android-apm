@@ -5,6 +5,7 @@
   const fmt = n => Number(n).toLocaleString("zh-CN");
   const signed = (n, digits = 0) => `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString("zh-CN", { maximumFractionDigits: digits, minimumFractionDigits: digits })}`;
   let result, dimension = "all", direction = "all", visibleCount = 12, retryLoad;
+  let enhanced = false;
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -95,9 +96,15 @@
     $("alertDownCount").textContent = fmt(result.rows.filter(row => row.material && row.direction === "down").length);
     const notes = ["以下变化来自有日志的样本，不是全量 ANR 发生率；同一事件可出现在多个维度，各项不能相加。线程、Activity 和堆栈是调查线索。统计为刷新时已入库的数据，后续回补可能改变数量。"];
     if (coverage && Math.abs(coverage[1] - coverage[0]) >= 0.5) notes.push("两期日志覆盖率相差较大，下降项可能受采集变化影响，需复核。");
-    if (!current.stackAvailable || !previous.stackAvailable) notes.push("历史快照缺少主线程特征，未将缺失当作零参与比较。");
-    if (current.invalid || previous.invalid || current.conflicts || previous.conflicts) notes.push(`已排除无法校验或冲突的日志：前期 ${fmt((previous.invalid || 0) + (previous.conflicts || 0))}，本期 ${fmt((current.invalid || 0) + (current.conflicts || 0))}。`);
+    if (enhanced) notes.push(current.stackAvailable && previous.stackAvailable
+      ? "两期均按增强版主线程栈规则分组。poll 表示取栈时的位置，不代表根因。"
+      : "至少一期缺少完整增强分类，已暂停堆栈维度比较，其他维度仍可查看。");
+    else if (!current.stackAvailable || !previous.stackAvailable) notes.push("历史快照缺少主线程特征，未将缺失当作零参与比较。");
+    if (current.invalid || previous.invalid) notes.push(`正文校验失败的记录已排除。前期 ${fmt(previous.invalid || 0)}，本期 ${fmt(current.invalid || 0)}。`);
+    if (current.conflicts || previous.conflicts) notes.push(`跨输入冲突的记录已排除。前期 ${fmt(previous.conflicts || 0)}，本期 ${fmt(current.conflicts || 0)}，可能与校验失败重叠。`);
     if (current.duplicates || previous.duplicates) notes.push(`重复上报已去重：前期 ${fmt(previous.duplicates || 0)}，本期 ${fmt(current.duplicates || 0)}。`);
+    if (current.sourceConflicts || previous.sourceConflicts) notes.push(`同一事件有不同指纹，按入库顺序只取首条。前期 ${fmt(previous.sourceConflicts || 0)}，本期 ${fmt(current.sourceConflicts || 0)}。`);
+    if (current.missingChunks || previous.missingChunks) notes.push(`校验失败中缺首片或分片不连续的记录，前期 ${fmt(previous.missingChunks || 0)}，本期 ${fmt(current.missingChunks || 0)}。`);
     $("alertCaveat").textContent = notes.join(" ");
     const t = result.thresholds;
     $("alertRule").textContent = `明显变化：数量变动 ≥${t.minDelta} 起、两期较大值 ≥${t.minCount} 起、涨跌幅 ≥${t.minPercent}%。优先展示日志内占比同向变化更明显的项；基数为 0 时标记“新增”。`;
@@ -116,10 +123,11 @@
   }
   function showPayload(payload, end) {
     if (payload.schema !== 1 || !payload.generatedAt || payload.clock !== "UTC ingestion date" || (end && payload.current?.end !== end)) throw new Error("预警数据版本或日期无效");
-    show(A.compare(payload.current, payload.previous), `预警更新于 ${payload.generatedAt.replace("T", " ").slice(0, 19)} UTC`);
+    show(A.compare(payload.current, payload.previous, {enhanced}), `预警更新于 ${payload.generatedAt.replace("T", " ").slice(0, 19)} UTC`);
   }
-  async function start({ dateEnd, readSnapshot }) {
+  async function start({ dateEnd, readSnapshot, enhanced: enabled = false }) {
     if (!$("anrAlerts")) return;
+    enhanced = enabled;
     let revision = 0;
     const load = async () => {
       const ownRevision = ++revision;
@@ -145,7 +153,7 @@
             return A.summarize(snapshot);
           }));
           if (!active()) return;
-          show(A.compare(...snapshots), "按归因所选结束日期计算 7 日窗口");
+          show(A.compare(...snapshots, {enhanced}), "按归因所选结束日期计算 7 日窗口");
         }
       } catch (error) {
         if (!active()) return;

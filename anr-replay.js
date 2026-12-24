@@ -84,7 +84,7 @@
     return "其他主线程栈";
   }
 
-  async function parse(row) {
+  async function parse(row, enhanced) {
     const p = JSON.parse(row.evidence);
     if (row.tl_status !== p.chat_tl_status) throw Error("回溯状态不符");
     const events = decodeTimeline(p);
@@ -109,14 +109,18 @@
       } catch (e) { issue = e.message; }
     } else issue = "未返回诊断分片";
     const info = window.AnrAttribution.anrInfo(body.longmsg || "");
-    const hint = stackHint(body.main_stack);
+    const stall = enhanced ? await window.AnrEvidence.read(p) : null;
+    const legacyError = issue && (chunks.size || ["captured","missing_main_stack","same_process_unmatched"].includes(row.anr_status))
+      ? "原诊断正文缺失或未通过校验，增强证据单独展示。" : null;
+    const assessment = enhanced ? window.AnrEvidence.diagnosis(body.main_stack, stall, row.anr_type, info.trigger, body.association, legacyError) : null;
+    const hint = assessment?.label || stackHint(body.main_stack);
     const evidence = body.longmsg ? (body.main_stack ? "栈与关联日志" : "仅关联日志")
       : body.unmatched_longmsg ? "候选日志" : body.main_stack ? "仅主线程栈" : "仅时间线";
-    return {row,events,body,issue,info,hint,evidence,anchor:p.chat_tl_anchor,context:p.chat_tl_context,
+    return {row,events,body,issue,info,hint,evidence,assessment,stall,anchor:p.chat_tl_anchor,context:p.chat_tl_context,
       gap:Number(p.chat_tl_gap_ms), drop:Number(p.chat_tl_drop_count), window:Number(p.chat_tl_window_s)};
   }
 
-  async function prepare(rows) {
+  async function prepare(rows, enhanced = false) {
     const missing = new Map(), errors = [], valid = [];
     const samples = rows.filter(r => {
       if (["partial","attached"].includes(r.tl_status)) return true;
@@ -127,7 +131,7 @@
     if (samples.length !== Math.min(total,300) || new Set(samples.map(r => r.event_id)).size !== samples.length)
       throw Error("回溯数据不完整或重复，请缩短日期范围重查");
     for (let i = 0; i < samples.length; i += 8) {
-      const batch = await Promise.allSettled(samples.slice(i,i+8).map(parse));
+      const batch = await Promise.allSettled(samples.slice(i,i+8).map(row => parse(row, enhanced)));
       for (const result of batch) {
         if (result.status === "fulfilled") valid.push(result.value);
         else errors.push(result.reason.message);
