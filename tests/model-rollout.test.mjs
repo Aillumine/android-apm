@@ -749,9 +749,11 @@ test("I4: refreshing or changing quick range on model_rollout does not bypass pr
     setTimeout,
     clearTimeout,
   };
-  // Expose state inspection hooks cleanly at EOF in VM only
+  // This non-ANR shell intentionally omits the optional evidence control.
+  assert.equal(document.getElementById("anrEvidence"), null);
+  assert.equal(document.getElementById("anrEvidenceControl"), null);
   const appSrc = readFileSync(new URL("../app.js", import.meta.url), "utf8")
-    + "\nwindow.__testState = () => ({ bypassSnapshot: state.bypassSnapshot, loadedSections: { ...state.loadedSections }, currentSection });";
+    + "\nwindow.__testState = () => ({ enhancedAnr: state.enhancedAnr, bypassSnapshot: state.bypassSnapshot, loadedSections: { ...state.loadedSections }, currentSection });";
   runInNewContext(appSrc, context);
   await new Promise((r) => setTimeout(r, 20));
 
@@ -759,6 +761,8 @@ test("I4: refreshing or changing quick range on model_rollout does not bypass pr
   runInNewContext("state.loadedSections.stability = true;", context);
   const before = window.__testState();
   assert.equal(before.currentSection, "model_rollout");
+  assert.equal(before.enhancedAnr, false);
+  assert.equal(before.loadedSections.model_rollout, true);
   assert.equal(before.bypassSnapshot, false);
   assert.equal(before.loadedSections.stability, true);
 
@@ -772,6 +776,7 @@ test("I4: refreshing or changing quick range on model_rollout does not bypass pr
   listeners.get("chip2").click();
   await new Promise((r) => setTimeout(r, 20));
   const afterChip = window.__testState();
+  assert.equal(afterChip.enhancedAnr, false);
   assert.equal(afterChip.bypassSnapshot, false);
   assert.equal(afterChip.loadedSections.stability, true);
   assert.ok(fetchCalls >= 9);

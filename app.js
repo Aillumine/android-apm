@@ -1502,7 +1502,9 @@ async function runSection(name, { force = false, silent = false } = {}) {
 }
 
 function switchSection(name) {
-  $("anrEvidenceControl").hidden = name !== "anr" && name !== "replay";
+  if (anrEvidenceControl) {
+    anrEvidenceControl.hidden = !anrEvidenceToggle || (name !== "anr" && name !== "replay");
+  }
   if (name !== currentSection) setStatus("");
   if (rangeKey(currentSection) !== rangeKey(name)) {
     savedRanges.set(rangeKey(currentSection), {
@@ -1565,10 +1567,17 @@ document.querySelectorAll(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => switchSection(btn.dataset.section));
 });
 
-// A view-only switch. Clear both modes before reloading so a failed request
-// cannot leave enhanced conclusions under a disabled checkbox (or vice versa).
-$("anrEvidence").checked = false;
-$("anrEvidence").onchange = event => {
+// Older or partial dashboard shells can omit the entire opt-in control.
+const anrEvidenceControl = $("anrEvidenceControl");
+const anrEvidenceToggle = $("anrEvidence");
+if (anrEvidenceControl && anrEvidenceToggle) {
+  anrEvidenceToggle.checked = false;
+  anrEvidenceToggle.onchange = changeAnrEvidence;
+}
+
+// Clear both views before reloading so a failed request cannot leave enhanced
+// conclusions under a disabled checkbox (or vice versa).
+function changeAnrEvidence(event) {
   state.enhancedAnr = event.target.checked;
   invalidateSection("anr");
   invalidateSection("replay");
@@ -1581,7 +1590,7 @@ $("anrEvidence").onchange = event => {
   $("sec-replay").disposeMatrix = null;
   $("sec-replay").replaceChildren();
   runSection(currentSection, {force: true});
-};
+}
 
 document.querySelectorAll("#quickRange .quick-chip").forEach((chip) => {
   chip.addEventListener("click", () => {

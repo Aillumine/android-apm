@@ -191,6 +191,8 @@ test("an unavailable CPU result preserves the requested event browser only for e
     runInNewContext(code+'\nwindow.loadAnr = loadAnr; window.state = state;', {
       window,document,location:{origin,hash:""},URLSearchParams,setTimeout,clearTimeout,
     });
+    assert.equal(controls.anrEvidence.checked,false);
+    assert.equal(typeof controls.anrEvidence.onchange,"function");
     window.state.enhancedAnr = enhanced;
     window.state.anrViewStatus = {phase:"ready",dateStart:"2026-12-08",dateEnd:"2026-12-14"};
     controls.startDate.value = "2026-12-15";
