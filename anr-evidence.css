@@ -1,0 +1,20 @@
+.anr-proof {
+  margin: 14px 0;
+  padding: 14px 16px;
+  background: #f4f8fb;
+  border: 1px solid #d9e4f0;
+  border-left: 4px solid #718197;
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.anr-proof[data-level="等待机制有支持"] { border-left-color: #087b6b; background: #eefaf7; }
+.anr-proof[data-level="有线索"] { border-left-color: #2563eb; }
+.anr-proof[data-level="证据冲突"] { border-left-color: #b45309; background: #fffbeb; }
+.anr-proof > strong { font-size: 14px; }
+.anr-proof > b { display: block; margin-top: 14px; }
+.anr-proof > details { margin: 7px 0; }
+.anr-proof summary { cursor: pointer; color: #1d4ed8; font-weight: 600; }
+.anr-proof pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.anr-proof > :last-child { margin-bottom: 0; }

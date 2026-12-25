@@ -62,6 +62,8 @@ def main():
     datasets = {}
     missing = []
     for name in query["datasets"]:
+        if name == "anr_stack_payload":
+            raise ValueError("Stack payloads are for assemble_anr.mjs only, never the light snapshot")
         path = args.results / f"{name}.json"
         if not path.exists():
             missing.append(name)

@@ -84,3 +84,32 @@ test("only correlated logs contribute the system reason and candidate logs stay 
   assert.equal(conflict.events.length,12);
   assert.equal(stackHint(" at android.os.MessageQueue.nativePollOnce"),"消息循环等待");
 });
+
+test("enhancement is opt-in and a broken optional attachment does not erase a valid timeline",async()=>{
+  runInNewContext(readFileSync(new URL("../anr-evidence.js",import.meta.url),"utf8"),context);
+  const stack="native: #00 pc (epoll_wait+2)\n at android.os.MessageQueue.nativePollOnce(Native method)";
+  const row=fixture({main_stack:stack},"missing_longmsg");
+  const fields=JSON.parse(row.evidence);
+  fields.anr_stall_v1=JSON.stringify({v:1,early:"matched",wait:"off",parts:1});
+  fields.anr_stall_v1_000=gzipSync(JSON.stringify({v:1,early:{
+    recovered:true,samples:[{ms:1005,cost:3,frames:["com.flow.mobile.fixture.Load.read"]}],
+  }})).toString("base64");
+  row.evidence=JSON.stringify(fields);
+  const legacy=(await prepare([row])).valid[0];
+  assert.equal(legacy.hint,"消息循环等待");
+  assert.equal(legacy.stall,null);
+  const enhanced=(await prepare([row],true)).valid[0];
+  assert.equal(enhanced.hint,"poll 采样时等待");
+  assert.equal(enhanced.assessment.level,"有线索");
+  assert.equal(enhanced.stall.early.samples[0].ms,1005);
+  const broken=(await prepare([{...row,evidence:JSON.stringify({...fields,anr_stall_v1_000:"!"})}],true)).valid[0];
+  assert.equal(broken.stall.invalid,true);
+  assert.equal(broken.assessment.level,"未定");
+  assert.equal(broken.body.main_stack,stack);
+  assert.equal(broken.events.length,12);
+  delete fields.anr_data_v1_000;
+  const missing = (await prepare([{...row,anr_status:"captured",evidence:JSON.stringify(fields)}],true)).valid[0];
+  assert.equal(missing.stall.early.samples.length,1);
+  assert.equal(missing.assessment.level,"未定");
+  assert.match(missing.assessment.note,/原诊断正文缺失/);
+});

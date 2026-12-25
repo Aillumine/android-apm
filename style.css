@@ -274,6 +274,21 @@ code {
 
 .anr-frame[hidden] { display: none; }
 
+#anrEvidenceControl:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#anrEvidenceControl:has(:checked) { color: #075985; background: #e0f2fe; border-color: #7dd3fc; }
+#anrEvidence { width: 16px; height: 16px; accent-color: #0369a1; }
+
 .anr-frame {
   display: block;
   width: 100%;

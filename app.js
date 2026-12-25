@@ -30,6 +30,7 @@ const state = {
   charts: {},
   bypassSnapshot: false,
   anrViewStatus: null,
+  enhancedAnr: false,
 };
 
 function $(id) {
@@ -137,14 +138,16 @@ window.queryAnrDatasets = async function(names, params) {
   if (!state.bypassSnapshot && !bypassPrefetch && names.length === 1) {
     const cache = window.ApmPrefetch;
     const summary = cache?.lookup(["anr_summary"], normalized);
-    if (names[0] === "anr_summary" && summary) return summary;
+    // Older light snapshots do not carry the optional stall summary.
+    if (names[0] === "anr_summary" && summary && (!state.enhancedAnr ||
+        summary.anr_summary.rows[0]?.stall_count != null)) return summary;
     const firstPage = Number(normalized.cursor_event_timestamp) === 0 && !normalized.cursor_event_id;
     const kind = normalized.record_kind;
     if (names[0] === "anr_page" && firstPage && ["all", "canonical", "candidate"].includes(kind)
         && summary?.anr_summary.rows[0]?.snapshot_etl === normalized.snapshot_etl) {
       const key = `anr_page_${kind}`;
       const page = cache?.lookup([key], normalized)?.[key];
-      if (page) return { anr_page: page };
+      if (page && (!state.enhancedAnr || page.rows.every(row => Object.hasOwn(row, "stall_json")))) return { anr_page: page };
     }
   }
   return queryDatasetsDirect(names, normalized);
@@ -1279,6 +1282,7 @@ function loadAnr(isCurrent) {
     request_id: requestId,
   });
   frame.dataset.anrRequestId = requestId;
+  if (state.enhancedAnr) query.set("enhanced", "1");
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => finish(new Error("ANR 数据加载超时")), 5 * 60 * 1000);
     cancelPendingAnr = () => finish();
@@ -1303,13 +1307,15 @@ function loadAnr(isCurrent) {
       if (event.data?.source !== "android-apm-anr" || event.data.requestId !== requestId) return;
       if (!isCurrent()) return finish();
       if (event.data.phase === "loading") return;
-      if (event.data.phase === "unavailable" && state.anrViewStatus?.phase === "ready") {
+      // A failed CPU query must not hide the independent browser for the requested dates.
+      const keepBrowser = query.get("enhanced") === "1" && event.data.phase === "unavailable";
+      if (!keepBrowser && event.data.phase === "unavailable" && state.anrViewStatus?.phase === "ready") {
         return finish(new Error(event.data.message + " 仍显示上次结果。"));
       }
-      if (event.data.phase === "ready" && (event.data.dateStart !== params.date_start ||
+      if ((event.data.phase === "ready" || keepBrowser) && (event.data.dateStart !== params.date_start ||
           event.data.dateEnd !== params.date_end)) return finish(new Error("返回日期不匹配"));
       if (event.data.view) applyAnrViewStatus(event.data);
-      finish(event.data.error ? new Error(event.data.error) : null);
+      finish(event.data.error && !keepBrowser ? new Error(event.data.error) : null);
     }
     window.addEventListener("message", onMessage);
     frame.src = `anr-dashboard.html?${query}`;
@@ -1325,6 +1331,8 @@ function applyAnrViewStatus(metadata) {
   const message = metadata.message || "CPU 归因";
   if (phase === "ready") {
     $("pageDesc").textContent = `下方 CPU 归因日期为 ${metadata.dateStart} 至 ${metadata.dateEnd}，顶部预警独立选择对比窗口`;
+  } else if (phase === "unavailable" && state.enhancedAnr) {
+    $("pageDesc").textContent = `${metadata.dateStart} 至 ${metadata.dateEnd} 的 CPU 归因不可用，可展开全部 ANR 查看证据`;
   }
   setDataStatus(phase === "loading" ? "loading" : phase === "unavailable" ? "error" : "ok",
     message);
@@ -1387,12 +1395,13 @@ const LOADERS = {
     try {
       if (!date_start || !date_end || date_start > date_end) throw Error("请选择有效日期范围");
       const params = { date_start, date_end };
+      if (state.enhancedAnr) params.include_stall = 1;
       const {anr_replay: data} = await queryDatasetsDirect(["anr_replay"], params);
       if (!isCurrent()) return;
       if (!Array.isArray(data.rows) || data.truncated) throw Error("未取得完整结果，请缩短时间范围");
       const rows = data.rows.map(row => Array.isArray(row)
         ? Object.fromEntries(data.columns.map((key,i) => [key,row[i]])) : row);
-      const result = await window.AnrReplay.prepare(rows);
+      const result = await window.AnrReplay.prepare(rows, state.enhancedAnr);
       if (isCurrent()) window.AnrReplay.render(root, result, date_start, date_end);
     } catch (error) {
       if (isCurrent()) root.textContent = "未能加载回溯，请检查日期后重新运行查询。";
@@ -1493,6 +1502,9 @@ async function runSection(name, { force = false, silent = false } = {}) {
 }
 
 function switchSection(name) {
+  if (anrEvidenceControl) {
+    anrEvidenceControl.hidden = !anrEvidenceToggle || (name !== "anr" && name !== "replay");
+  }
   if (name !== currentSection) setStatus("");
   if (rangeKey(currentSection) !== rangeKey(name)) {
     savedRanges.set(rangeKey(currentSection), {
@@ -1554,6 +1566,31 @@ function invalidateAll() {
 document.querySelectorAll(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => switchSection(btn.dataset.section));
 });
+
+// Older or partial dashboard shells can omit the entire opt-in control.
+const anrEvidenceControl = $("anrEvidenceControl");
+const anrEvidenceToggle = $("anrEvidence");
+if (anrEvidenceControl && anrEvidenceToggle) {
+  anrEvidenceToggle.checked = false;
+  anrEvidenceToggle.onchange = changeAnrEvidence;
+}
+
+// Clear both views before reloading so a failed request cannot leave enhanced
+// conclusions under a disabled checkbox (or vice versa).
+function changeAnrEvidence(event) {
+  state.enhancedAnr = event.target.checked;
+  invalidateSection("anr");
+  invalidateSection("replay");
+  state.anrViewStatus = null;
+  const frame = $("anrFrame");
+  frame.hidden = true;
+  frame.removeAttribute("src");
+  delete frame.dataset.anrRequestId;
+  $("sec-replay").disposeMatrix?.();
+  $("sec-replay").disposeMatrix = null;
+  $("sec-replay").replaceChildren();
+  runSection(currentSection, {force: true});
+}
 
 document.querySelectorAll("#quickRange .quick-chip").forEach((chip) => {
   chip.addEventListener("click", () => {

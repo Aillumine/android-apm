@@ -5,6 +5,7 @@
 
   const MAX_BODY = 112 * 1024;
   const params = new URLSearchParams(location.search);
+  const enhanced = params.get("enhanced") === "1";
   const requestId = params.get("request_id") || "";
   const dateStart = params.get("date_start");
   const dateEnd = params.get("date_end");
@@ -27,10 +28,10 @@
     return String(value);
   }
 
-  async function decode(chunks, { requireLongmsg = true } = {}) {
+  async function decode(chunks, { requireLongmsg = true, maxBytes = MAX_BODY } = {}) {
     const indexes = [...chunks.keys()].sort((a, b) => a - b);
     if (!indexes.length || indexes.length > 100 || indexes.some((index, position) => index !== position)) {
-      throw new Error("ANR 正文分片缺失或不连续");
+      throw Object.assign(new Error("ANR 正文分片缺失或不连续"), {code: "missing_chunks"});
     }
     const base64 = indexes.map(index => {
       const part = chunks.get(index);
@@ -47,7 +48,7 @@
         const { done, value } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > MAX_BODY) {
+        if (size > Math.min(MAX_BODY, maxBytes)) {
           await reader.cancel();
           throw new Error("ANR 正文超过上限");
         }
@@ -82,6 +83,23 @@
     if (typeof rawParams !== "string" || new TextEncoder().encode(rawParams).byteLength > (256 * 1024)) throw new Error("单事件参数超出读取上限");
     const values = JSON.parse(rawParams);
     if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error("事件参数不是对象");
+    // The envelope is verified above. The two independent documents may fail separately.
+    const stall = enhanced ? await window.AnrEvidence.read(values) : null;
+    if (stall && row.record_kind === "other" && row.anr_status !== "missing_longmsg" && Number(expected.chunk_count) === 0 &&
+        !Object.keys(values).some(key => /^anr_data_v1_\d{3}$/.test(key))) {
+      return {stall, exitType: values.anr_type};
+    }
+    try {
+      const body = await decodeLegacy(values, row, expected);
+      if (!enhanced) return body;
+      return {...body, stall, exitType: values.anr_type, legacyError: null};
+    } catch (error) {
+      if (!stall) throw error;
+      return {stall, exitType: values.anr_type, legacyError: "原诊断正文缺失或未通过校验，增强证据单独展示。"};
+    }
+  }
+
+  async function decodeLegacy(values, row, expected) {
     const chunks = new Map();
     for (const [key, value] of Object.entries(values)) {
       const match = /^anr_data_v1_(\d{3})$/.exec(key);
@@ -98,6 +116,7 @@
     if (row.record_kind === "canonical" && (!hasLog || hasCandidate || body.association !== "process_time_correlated")) throw new Error("规则关联日志与正文状态不一致");
     if (row.anr_status === "captured" && !(typeof body.main_stack === "string" && body.main_stack.trim())) throw new Error("captured 事件缺少主线程栈");
     if (row.anr_status === "missing_main_stack" && body.main_stack?.trim()) throw new Error("主线程栈状态与正文不一致");
+    if (row.record_kind === "other" && (hasLog || hasCandidate)) throw new Error("非关联事件包含异常日志");
     return body;
   }
 
@@ -229,7 +248,7 @@
     return samples;
   }
 
-  async function build(payloadRows, detailRows, { maxEvents = 5000 } = {}) {
+  async function build(payloadRows, detailRows, { maxEvents = 5000, onBody } = {}) {
     const groups = new Map(), detail = new Map();
     for (const row of payloadRows) {
       const id = required(row.event_id, "event_id");
@@ -279,6 +298,10 @@
         ramMb: ram, ramBucket: bucket(ram) };
       events[id] = event;
       anrEvents[id] = anrInfo(body.longmsg);
+      if (onBody) {
+        if ((body.association != null && body.association !== "process_time_correlated") || body.unmatched_longmsg) throw new Error("日志关联标记冲突");
+        onBody(id, body);
+      }
       samples.push(...cpuSamples(id, event, anrEvents[id].reason));
     }
     samples.sort((a, b) => a.eventTime.localeCompare(b.eventTime) || a.eventId.localeCompare(b.eventId) || a.block - b.block || b.cpu - a.cpu);
@@ -365,11 +388,40 @@
     window.readAnrLongMsg = async id => (await window.readAnrBody(id)).longmsg;
   }
 
+  // One selected record per call. Never satisfy the v1 decoder with another record's chunks.
+  async function buildCpuRow(row, {includeEvidence = false, stackLabels = false} = {}) {
+    const {event_id, event_date, event_timestamp} = row;
+    const values = JSON.parse(row.evidence);
+    if (!["captured", "missing_main_stack"].includes(values.anr_status)) throw new Error("非关联事件");
+    const payload = Object.entries(values)
+      .filter(([key]) => key !== "anr_type" && !key.startsWith("anr_stall_v1"))
+      .map(([event_param_key, event_param_value]) =>
+        ({event_id, event_date, event_timestamp, event_param_key, event_param_value}));
+    let original;
+    const item = await build(payload, [{event_id, event_timestamp, platform: "Android",
+      app_info_json: JSON.stringify({id: "com.flow.mobile", version: row.app_version}),
+      device_json: JSON.stringify({operating_system_version: row.os_version})}],
+      includeEvidence || stackLabels ? {onBody: (_, body) => { original = body; }} : {});
+    if (item.meta.events && stackLabels) {
+      if (original.association !== "process_time_correlated") throw new Error("未确认的日志关联");
+      const info = item.anrEvents[event_id];
+      info.stackFamily = window.AnrAlerts.stackFamily(original.main_stack);
+      info.stackFamilyV2 = window.AnrEvidence.stackLabel(original.main_stack);
+    }
+    if (item.meta.events && includeEvidence) {
+      const event = item.events[event_id];
+      event.body = original;
+      event.anr_type = values.anr_type;
+      event.stallParams = Object.fromEntries(Object.entries(values).filter(([k]) => k.startsWith("anr_stall_v1")));
+    }
+    return item;
+  }
+
   async function liveCpu() {
     status.textContent = `正在查询 ${dateStart} 至 ${dateEnd} 的 CPU 归因…`;
     // The report host resolves the published view in the top-level dashboard.
     const { anr_cpu_range: result } = await window.parent.queryAnrDatasets(["anr_cpu_range"], {
-      date_start: dateStart, date_end: dateEnd,
+      date_start: dateStart, date_end: dateEnd, ...(enhanced ? {include_stall: 1} : {}),
     });
     const rows = rowsOf(result);
     const eligible = Number(rows[0]?.eligible ?? 0);
@@ -381,13 +433,7 @@
       const day = String(event_date).slice(0, 10);
       if (!event_id || day < dateStart || day > dateEnd) throw new Error("归因事件日期或标识异常");
       try {
-        const values = JSON.parse(row.evidence);
-        if (!["captured", "missing_main_stack"].includes(values.anr_status)) throw new Error("非关联事件");
-        const payload = Object.entries(values).map(([event_param_key, event_param_value]) =>
-          ({ event_id, event_date, event_timestamp, event_param_key, event_param_value }));
-        const item = await build(payload, [{ event_id, event_timestamp, platform: "Android",
-          app_info_json: JSON.stringify({ id: "com.flow.mobile", version: row.app_version }),
-          device_json: JSON.stringify({ operating_system_version: row.os_version }) }]);
+        const item = await buildCpuRow(row, {includeEvidence: enhanced});
         if (!item.meta.events) { data.meta.unsupportedVersions++; continue; }
         Object.assign(data.events, item.events);
         Object.assign(data.anrEvents, item.anrEvents);
@@ -420,20 +466,27 @@
     try {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStart || "") || !/^\d{4}-\d{2}-\d{2}$/.test(dateEnd || "") || dateStart > dateEnd) throw new Error("日期参数无效，请从主看板选择日期");
       // Warning failures must not block the existing CPU attribution view.
-      window.AnrAlertsView?.start({ dateEnd, readSnapshot });
+      window.AnrAlertsView?.start({ dateEnd, readSnapshot, enhanced });
       const cached = await selectedCpu();
       if (cached.schema !== 1 || cached.dateStart !== dateStart || cached.dateEnd !== dateEnd) throw new Error("CPU 预取日期不匹配");
       const data = cached.data;
       if (!data?.meta || !data.events || !data.anrEvents || !Array.isArray(data.samples) || Number(data.meta.events) !== Object.keys(data.events).length) throw new Error("CPU 预取结构或事件计数无效");
-      if (cached.live) window.readAnrLongMsg = async id => data.events[id].longmsg;
-      else connectSnapshot(data);
+      if (cached.live) {
+        window.readAnrLongMsg = async id => data.events[id].longmsg;
+        if (enhanced) window.readAnrBody = async id => {
+          const event = data.events[id];
+          return {...event.body, stall: await window.AnrEvidence.read(event.stallParams)};
+        };
+      } else connectSnapshot(data);
       window.DATA = data;
       const source = document.getElementById("anrSnapshotSource");
       const generated = data.meta.generated_at || cached.generated_at;
       const provenance = cached.live ? `实时查询 · 按事件 ID 抽样 ${data.meta.inputEvents}/${cached.eligible} 起` : archivedCpuRanges.has(`${dateStart}_${dateEnd}`) ? "已发布 v33 历史归档" : "已发布 CPU 归因预取";
       const detail = `${provenance} · ${dateStart} 至 ${dateEnd} · ${Number(data.meta.events).toLocaleString()} 起有日志事件 · ${data.samples.length.toLocaleString()} 条首屏 CPU 采样${generated ? ` · 生成于 ${generated}` : ""}`;
       source.textContent = detail; source.hidden = false;
-      const coverage = data.meta.inputEvents == null ? "" : ` 输入 ${Number(data.meta.inputEvents).toLocaleString()} 起；正文校验失败 ${Number(data.meta.invalidEvents || 0).toLocaleString()} 起；版本不在归因范围 ${Number(data.meta.unsupportedVersions || 0).toLocaleString()} 起。`;
+      const missing = data.meta.missingChunkEvents == null ? "" : `（其中缺首片或不连续 ${data.meta.missingChunkEvents} 起）`;
+      const conflicts = data.meta.sourceConflicts ? ` 同一事件不同指纹 ${data.meta.sourceConflicts} 起，仅使用排序首条。` : "";
+      const coverage = data.meta.inputEvents == null ? "" : ` 输入 ${Number(data.meta.inputEvents).toLocaleString()} 起；正文校验失败 ${Number(data.meta.invalidEvents || 0).toLocaleString()} 起${missing}；版本不在归因范围 ${Number(data.meta.unsupportedVersions || 0).toLocaleString()} 起。${conflicts}`;
       document.getElementById("anrFoot").textContent = `${detail}。${coverage}${data.meta.conflicts ? `另有 ${data.meta.conflicts} 起日志冲突，未计入统计。` : ""}此处仅统计已关联的日志。`;
       const script = document.createElement("script");
       script.src = "anr-dashboard.js";
@@ -461,6 +514,6 @@
     }
   }
 
-  window.AnrAttribution = { build, anrInfo, cpuSamples, classify, decode, decodeEvent, validEventHour, connectSnapshot };
+  window.AnrAttribution = { build, buildCpuRow, anrInfo, cpuSamples, classify, decode, decodeEvent, validEventHour, connectSnapshot, enhanced };
   if (status) start();
 })();
