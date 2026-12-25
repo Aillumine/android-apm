@@ -4,10 +4,10 @@ import {runInNewContext} from "node:vm";
 import {gzipSync} from "node:zlib";
 import test from "node:test";
 
-function setup(enhanced = true) {
+function setup(enhanced = true, createElement) {
   const window = {};
   const context = {
-    window, document: {getElementById: () => null}, location: {search: enhanced ? "?enhanced=1" : ""},
+    window, document: {getElementById: () => null, createElement}, location: {search: enhanced ? "?enhanced=1" : ""},
     Blob, DecompressionStream, TextDecoder, TextEncoder, Uint8Array, URLSearchParams, atob,
   };
   for (const file of ["anr-evidence.js", "anr-alerts.js", "anr-loader.js"]) {
@@ -71,6 +71,51 @@ test("decode limits, chain direction and evidence levels do not promote a timest
   const meta = await read({anr_stall_v1:JSON.stringify({v:1,early:"matched",wait:"resolved",parts:0})});
   assert.equal(diagnosis(top,meta).level,"未定");
   assert.equal(await read({}),null);
+});
+
+test("initializer names match the raw exit stack and render as plain text without changing ordinary methods", async () => {
+  const elements = [];
+  const api = setup(true, tag => {
+    const element = {tag, dataset:{}, append(){}, set innerHTML(_) { assert.fail("stack frames must be text"); }};
+    elements.push(element);
+    return element;
+  }).AnrEvidence;
+  const owner = "com.flow.mobile.Outer$Inner";
+  for (const name of ["init", "clinit"]) {
+    const symbol = owner + ".." + name;
+    const restored = owner + ".<" + name + ">";
+    const ordinary = owner + "." + name;
+    const raw = "  at " + restored + "(Example.kt:1)";
+    const detail = await api.read(params({
+      v:1, early:{...early, samples:samples.map(s => ({...s, frames:[symbol, ordinary, symbol+"Helper"]}))},
+      wait:{...wait, threads:[{role:"main",frames:[symbol]}, ...wait.threads.slice(1)]},
+    }));
+    assert.equal(detail.early.samples[0].frames.join("\n"), [restored, ordinary, symbol+"Helper"].join("\n"));
+    assert.equal(detail.wait.threads[0].frames[0], restored);
+    const result = api.diagnosis(raw,detail);
+    assert.equal(result.level, "等待机制有支持");
+    assert.equal(api.diagnosis(raw.replace(restored,ordinary),detail).level, "证据冲突");
+    elements.length = 0;
+    api.panel(result, detail);
+    assert.ok(elements.some(n => n.tag === "summary" && n.textContent.endsWith(restored)));
+    assert.ok(elements.some(n => n.tag === "pre" && n.textContent === "#0  " + restored));
+  }
+});
+
+test("initializer frames obey encoded limits and reject raw angle brackets before decoding", async () => {
+  const {read} = setup().AnrEvidence;
+  for (const limit of [96, 128]) {
+    const encodeFrame = frame => limit === 96
+      ? params({v:1,wait:{...wait,threads:[{role:"main",frames:[frame]}, ...wait.threads.slice(1)]}})
+      : params({v:1,early:{...early,samples:[{...samples[0],frames:[frame]}]}});
+    const wire = "com.flow.mobile.".padEnd(limit - 8, "A") + "..clinit";
+    const result = await read(encodeFrame(wire));
+    const decoded = limit === 96 ? result.wait.threads[0] : result.early.samples[0];
+    assert.equal(decoded.frames[0], wire.replace("..clinit", ".<clinit>"));
+    for (const bad of [wire.replace("..", "A.."), "X.<init>", "X.<clinit>", "X..<img>", "X..init\n"]) {
+      assert.equal((await read(encodeFrame(bad))).invalid, true);
+    }
+  }
 });
 
 test("malformed optional data fails closed independently of the original stack and event identity", async () => {

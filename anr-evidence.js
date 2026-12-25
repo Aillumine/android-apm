@@ -54,8 +54,9 @@
   }
   function frames(values, max, maxLength) {
     check(Array.isArray(values) && values.length <= max);
-    check(values.every(v => typeof v === "string" && /^[A-Za-z0-9_.$-]+$/.test(v) && v.length <= maxLength));
-    return values;
+    check(values.every(v => typeof v === "string" && v.length <= maxLength && /^[A-Za-z0-9_.$-]+$/.test(v)));
+    // Enforce the wire budget before restoring JVM names for both comparison and text display.
+    return values.map(v => v.replace(/^([^.]+(?:\.[^.]+)*)\.\.(init|clinit)$/, "$1.<$2>"));
   }
   function sampleWindow(value) {
     check(typeof value.recovered === "boolean");
